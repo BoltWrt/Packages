@@ -110,7 +110,7 @@ submit() {
 	queue_lock || return 1
 	read_request
 	case "$mode/$reason/$request_mode" in
-		restart/cron/stop|restart/monitor/stop|restart/iface/stop)
+		restart/boot/stop|restart/cron/stop|restart/monitor/stop|restart/iface/stop)
 			queue_unlock
 			return 0
 			;;

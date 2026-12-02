@@ -133,7 +133,7 @@ touch "$TASK_ROOT/update-probed"
         self.write("hold-stop", "")
         stop = self.launch("stop")
         self.wait_for(lambda: (self.root / "calls").exists())
-        for reason in ("monitor", "cron", "iface"):
+        for reason in ("boot", "monitor", "cron", "iface"):
             self.finish(self.launch("restart", reason))
         (self.root / "hold-stop").unlink()
         self.finish(stop)

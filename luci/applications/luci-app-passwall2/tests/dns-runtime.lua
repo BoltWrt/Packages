@@ -251,4 +251,17 @@ test("mount-only interrupted state also refreshes running dnsmasq", function()
 	assert(restarts() == 1)
 end)
 
+test("failed recovery restart remains retryable after ownership is restored", function()
+	for _, action in ipairs({"recover", "release"}) do
+		local env, disk, _, restarts = load_helper({dhcp = {dns_redirect = "0"},
+			state = {dnsmasq_dns_redirect = "1"}, restart_status = 1})
+		assert(env[action]({}) == false)
+		assert(disk.dhcp.dns_redirect == "1" and disk.passwall2.dnsmasq_dns_redirect == nil)
+		assert(disk.passwall2.dnsmasq_restart_pending == "1" and restarts() == 1)
+		local retry, restored, _, retried = load_helper({dhcp = disk.dhcp, state = disk.passwall2})
+		assert(retry.recover({}) and retried() == 1 and next(restored.passwall2) == nil)
+		assert(retry.recover({}) and retried() == 1)
+	end
+end)
+
 print("PASS " .. count .. " DNS runtime regression cases")

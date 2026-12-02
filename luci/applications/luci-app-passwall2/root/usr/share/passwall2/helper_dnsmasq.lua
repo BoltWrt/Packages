@@ -125,19 +125,27 @@ local function mount_path(var, add)
 	return set_option("dhcp", "addnmount", #values > 0 and values or nil) and uci:commit("dhcp")
 end
 
+local function mark_restart_pending()
+	if uci:get(c_config, "@global[0]", "dnsmasq_restart_pending") == "1" then return true end
+	return set_option(c_config, "dnsmasq_restart_pending", "1") and uci:commit(c_config)
+end
+
 function recover(var)
 	local pending = #get_servers(c_config, "@global[0]", "dnsmasq_servers") > 0
 		or uci:get(c_config, "@global[0]", "dnsmasq_dns_redirect") ~= nil
 		or uci:get(c_config, "@global[0]", "dnsmasq_noresolv") ~= nil
+		or uci:get(c_config, "@global[0]", "dnsmasq_restart_pending") == "1"
 	for _, path in ipairs(get_servers("dhcp", "@dnsmasq[0]", "addnmount")) do
 		if path == "/tmp/etc/passwall2/acl/acl_default_dnsmasq.d" then pending = true end
 	end
-	if not (restore_servers() and restore_settings() and mount_path(var, false)) then
+	if not pending then return true end
+	-- Persist the restart obligation before restoring/removing ownership keys.
+	-- A failed restart or interrupted process must remain retryable when disabled.
+	if not (mark_restart_pending() and restore_servers() and restore_settings() and mount_path(var, false)) then
 		api.log(0, "Failed to recover dnsmasq runtime settings; recovery state retained.")
 		return false
 	end
-	if pending then return restart({LOG = "0"}) end
-	return true
+	return restart({LOG = "0"})
 end
 
 function begin(var)
@@ -151,7 +159,7 @@ function begin(var)
 end
 
 function release(var)
-	if not (restore_servers() and restore_settings() and mount_path(var, false)) then
+	if not (mark_restart_pending() and restore_servers() and restore_settings() and mount_path(var, false)) then
 		api.log(0, "Failed to release dnsmasq runtime settings; recovery state retained.")
 		return false
 	end
@@ -196,6 +204,11 @@ function restart(var)
 	local LOG = var["LOG"]
 	if sys.call("/etc/init.d/dnsmasq restart >/dev/null 2>&1") ~= 0 then
 		api.log(0, "Failed to restart dnsmasq service.")
+		return false
+	end
+	if uci:get(c_config, "@global[0]", "dnsmasq_restart_pending") ~= nil
+		and not (set_option(c_config, "dnsmasq_restart_pending", nil) and uci:commit(c_config)) then
+		api.log(0, "Failed to complete dnsmasq recovery state.")
 		return false
 	end
 	if LOG == "1" then
