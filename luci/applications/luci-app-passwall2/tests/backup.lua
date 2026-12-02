@@ -8,7 +8,7 @@ local function output(s) local f=assert(io.popen(s)); local v=f:read('*a'); f:cl
 local function read(p) local f=io.open(p,'rb'); if not f then return nil end; local v=f:read('*a');f:close();return v end
 local function write(p,v) local f=assert(io.open(p,'wb'));assert(f:write(v));assert(f:close());return #v end
 assert(call('mkdir -p '..q(tmp))==0)
-local serial, failCopy, failRename, busy = 0, nil, nil, false
+local serial, failCopy, failRename, failRollback, busy = 0, nil, nil, false, false
 local fs = {}
 function fs.lstat(p,field)
  local line=output('stat -c "%F|%s|%Y|%u" -- '..q(p)..' 2>/dev/null')
@@ -21,7 +21,7 @@ fs.stat=fs.lstat
 function fs.mkdir(p,mode) return call('mkdir -m '..tostring(mode)..' -- '..q(p)..' 2>/dev/null')==0 end
 function fs.chmod(p,mode) return call('chmod '..tostring(mode)..' -- '..q(p))==0 end
 function fs.copy(a,b) if failCopy and b:find(failCopy,1,true) then return false end;return call('cp -- '..q(a)..' '..q(b))==0 end
-function fs.rename(a,b) if failRename and b:find(failRename,1,true) and a:find('.restore-',1,true) then return false end;return os.rename(a,b) end
+function fs.rename(a,b) if failRollback and a:find(".original-",1,true) then return false end;if failRename and b:find(failRename,1,true) and a:find('.restore-',1,true) then return false end;return os.rename(a,b) end
 function fs.unlink(p) return os.remove(p) end
 fs.readfile,fs.writefile=read,write
 function fs.dir(p) local items={};for name in output('ls -1A -- '..q(p)):gmatch('[^\n]+') do items[#items+1]=name end;local i=0;return function() i=i+1;return items[i] end end
@@ -32,15 +32,19 @@ local function parse(v) local f=loadstring('return '..v);if not f then return ni
 local nativeOK,native=pcall(require,'uci')
 local function cursor(config,saved)
  if nativeOK then return native.cursor(config,saved) end
- return {load=function(_,name) return not (read(config..'/'..name) or ''):find('unterminated',1,true) end,
- foreach=function(_,name,kind,fn) if (read(config..'/'..name) or ''):find('config ',1,true) then fn({}) end end,unload=function() end}
+ local content={}
+ return {load=function(_,name) content[name]=read(config..'/'..name) or '';return not content[name]:find('unterminated',1,true) end,
+ foreach=function(_,name,kind,fn) if (content[name] or ''):find('config ',1,true) then fn({['.name']='main'}) end end,
+ get=function(_,name,section,option) return (content[name] or ''):match(' option '..option.." '([^']*)'") end,
+ delete=function(_,name,section,option) content[name]=content[name]:gsub(' option '..option.." '[^']*'\n",'');return true end,
+ commit=function(_,name) write(config..'/'..name,content[name]);return true end,unload=function() end}
 end
 local nixioOK,nixio=pcall(require,'nixio')
 if nixioOK then
  local nativeFS=require 'nixio.fs'
  fs=setmetatable({
   copy=function(a,b) if failCopy and b:find(failCopy,1,true) then return false end;return nativeFS.copy(a,b) end,
-  rename=function(a,b) if failRename and b:find(failRename,1,true) and a:find('.restore-',1,true) then return false end;return nativeFS.rename(a,b) end
+  rename=function(a,b) if failRollback and a:find(".original-",1,true) then return false end;if failRename and b:find(failRename,1,true) and a:find('.restore-',1,true) then return false end;return nativeFS.rename(a,b) end
  },{__index=nativeFS})
  encode,decode=nixio.bin.b64encode,nixio.bin.b64decode
 end
@@ -61,7 +65,7 @@ local function setup()
   end
   return {close=function() end}
  end}
- return M.new(deps),root
+ return M.new(deps),root,deps
 end
 local function unchanged(root)
  for _,name in ipairs({'etc/config/passwall2','etc/config/passwall2_server','usr/share/passwall2/domains_excluded'}) do assert(read(root..'/'..name)=='original:'..name,name..' changed after failure') end
@@ -136,4 +140,40 @@ do
  assert(read(targetRoot..'/etc/config/passwall2')==read(root..'/etc/config/passwall2'))
  busy=true;assert(not pcall(upload,target,bytes),'busy transaction accepted');busy=false
 end
-print('PASS backup transactions: full/multipart, archive rejection, copy/rename rollback, sequence, owner, existing symlink, export; native UCI='..tostring(nativeOK)..', native nixio='..tostring(nixioOK))
+do
+ local api,root,deps=setup();local stops,resumes=0,0
+ deps.stop=function()
+  stops=stops+1;unchanged(root)
+  assert(output('find '..q(root)..' -name "*.restore-*"')~='','stop happened before staging')
+  assert(output('find '..q(root)..' -name "*.original-*"')=='','original snapshot predates stop')
+  return true
+ end
+ deps.resume=function()resumes=resumes+1;return true end
+ assert(upload(api,assert(read(fixtures..'/ownership.gz'))).complete)
+ assert(stops==1 and resumes==0)
+ local config=assert(read(root..'/etc/config/passwall2'))
+ assert(not config:find('dnsmasq_',1,true) and config:find('enabled',1,true),'foreign ownership survived')
+end
+for _,failure in ipairs({'stage','stop','replace','rollback'}) do
+ local api,root,deps=setup();local stops,resumes=0,0
+ local cleaned="config global 'original'\n option enabled '1'\n"
+ deps.stop=function()
+  stops=stops+1
+  if failure=='stop' then return false end
+  write(root..'/etc/config/passwall2',cleaned)
+  return true
+ end
+ deps.resume=function()resumes=resumes+1;return true end
+ if failure=='stage' then failCopy='passwall2_server.restore-' end
+ if failure=='replace' or failure=='rollback' then failRename='/passwall2_server' end
+ failRollback=failure=='rollback'
+ local ok=pcall(upload,api,assert(read(fixtures..'/valid.gz')))
+ failCopy,failRename,failRollback=nil,nil,false
+ assert(not ok)
+ if failure=='stage' then assert(stops==0 and resumes==0);unchanged(root)
+ elseif failure=='stop' then assert(stops==1 and resumes==1);unchanged(root)
+ elseif failure=='replace' then
+  assert(stops==1 and resumes==1 and read(root..'/etc/config/passwall2')==cleaned,'rollback used pre-stop DNS state')
+ else assert(stops==1 and resumes==0);assert(output('find '..q(root)..' -name "*.original-*"')~='','rollback originals lost') end
+end
+print('PASS backup transactions: full/multipart, archive rejection, copy/rename rollback, sequence, owner, existing symlink, export, DNS ownership sanitization, stop/stage/rollback lifecycle; native UCI='..tostring(nativeOK)..', native nixio='..tostring(nixioOK))

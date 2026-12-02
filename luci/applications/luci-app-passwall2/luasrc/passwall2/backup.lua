@@ -1,5 +1,6 @@
 -- Bounded, session-owned backup uploads. No archive-controlled path is extracted.
 local M = { MAX_UPLOAD = 10 * 1024 * 1024, CHUNK = 64 * 1024, MAX_DATA = 20 * 1024 * 1024 }
+local runtime_options = { "dnsmasq_servers", "dnsmasq_dns_redirect", "dnsmasq_noresolv", "dnsmasq_resolvfile", "dnsmasq_runtime_resolvfile", "dnsmasq_restart_pending" }
 local names = { "etc/config/passwall2", "etc/config/passwall2_server", "usr/share/passwall2/domains_excluded" }
 local allowed, parents = {}, { etc=true, ["etc/config"]=true, usr=true, ["usr/share"]=true, ["usr/share/passwall2"]=true }
 for _, name in ipairs(names) do allowed[name] = true end
@@ -140,11 +141,28 @@ function M.new(d)
 					local valid = cursor:load(config)
 					local sections = 0
 					if valid then cursor:foreach(config, nil, function() sections = sections + 1 end) end
-					cursor:unload(config)
 					check(valid and sections > 0, "Invalid UCI configuration in backup")
+					if config == "passwall2" then
+						-- These keys describe the source router's running DNS transaction,
+						-- not portable configuration or this router's recovery ownership.
+						local changed = false
+						cursor:foreach(config, "global", function(section)
+							for _, option in ipairs(runtime_options) do
+								if cursor:get(config, section[".name"], option) ~= nil then
+									check(cursor:delete(config, section[".name"], option), "Unable to sanitize DNS runtime state")
+									changed = true
+								end
+							end
+						end)
+						if changed then
+							check(cursor:commit(config) and fs.copy(dir .. "/config/" .. config, entry.path), "Unable to stage portable configuration")
+							entry.size = check(fs.stat(entry.path,"size"), "Missing portable configuration")
+						end
+					end
+					cursor:unload(config)
 				end
 			end
-			local staged, installed = {}, {}
+			local staged, installed, stopping = {}, {}, false
 			local ok, err = pcall(function()
 				for _, entry in ipairs(entries) do
 					local target = root .. "/" .. entry.name
@@ -161,6 +179,14 @@ function M.new(d)
 					staged[#staged+1] = entry
 					write(entry.stage, "")
 					check(fs.copy(entry.path, entry.stage) and fs.stat(entry.stage,"size") == entry.size and fs.chmod(entry.stage,600), "Unable to stage configuration replacement")
+				end
+				-- Release the current router's DNS ownership while its configuration
+				-- still exists. A failed stop never installs uploaded configuration.
+				stopping = true
+				check(not d.stop or d.stop(), "Unable to stop the current client service")
+				for _, entry in ipairs(staged) do
+					local kind = fs.lstat(entry.target,"type")
+					check(not kind or kind == "reg", "Unsafe configuration after service stop")
 					entry.existed = kind == "reg"
 					if entry.existed then
 						write(entry.old, "")
@@ -184,7 +210,11 @@ function M.new(d)
 					fs.unlink(entry.stage)
 					if recovered then fs.unlink(entry.old) end
 				end
-				check(recovered, "Restore failed and rollback needs manual recovery; original .original files were retained")
+				check(recovered, "Restore failed and rollback needs manual recovery; original .original files were retained and the client remains stopped")
+				if stopping and d.resume then
+					local resumed, success = pcall(d.resume)
+					check(resumed and success, "Original configuration retained, but the previous client service could not be resumed")
+				end
 				error(err, 0)
 			end
 			for _, entry in ipairs(staged) do fs.unlink(entry.old) end
@@ -262,7 +292,16 @@ end
 
 function M.default()
 	local nixio, fs = require "nixio", require "nixio.fs"
-	return M.new({fs=fs, uid=nixio.getuid(), quote=require("luci.util").shellquote, call=require("luci.sys").call,
+	local call, resume_client = require("luci.sys").call, false
+	return M.new({fs=fs, uid=nixio.getuid(), quote=require("luci.util").shellquote, call=call,
+		stop=function()
+			local mode = (fs.readfile("/var/lock/passwall2.request") or ""):match("^[^\n]*\n([^\n]*)")
+			resume_client = mode ~= "stop" and (mode == "start" or mode == "restart" or fs.stat("/tmp/etc/passwall2","type") == "dir")
+			return call("/etc/init.d/passwall2 stop >/dev/null 2>&1") == 0
+		end,
+		resume=function()
+			return not resume_client or call("/etc/init.d/passwall2 start >/dev/null 2>&1") == 0
+		end,
 		cursor=require("uci").cursor, parse=require("luci.jsonc").parse, stringify=require("luci.jsonc").stringify,
 		decode=nixio.bin.b64decode, encode=nixio.bin.b64encode,
 		random=function()

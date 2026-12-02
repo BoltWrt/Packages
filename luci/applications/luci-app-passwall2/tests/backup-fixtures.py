@@ -27,6 +27,8 @@ def archive(name, members):
     (out / (name + '.gz')).write_bytes(gzip.compress(buffer.getvalue(), mtime=0))
 
 archive('valid', entries)
+runtime = b"".join((" option " + key + " 'foreign-state'\n").encode() for key in ('dnsmasq_servers', 'dnsmasq_dns_redirect', 'dnsmasq_noresolv', 'dnsmasq_resolvfile', 'dnsmasq_runtime_resolvfile', 'dnsmasq_restart_pending'))
+archive('ownership', [('etc/config/passwall2', client + runtime)] + entries[1:])
 archive('traversal', entries + [('../escaped', b'bad')])
 archive('absolute', [('/etc/config/passwall2', client)])
 archive('symlink', [('etc/config/passwall2', b'', tarfile.SYMTYPE, '/etc/shadow')])
