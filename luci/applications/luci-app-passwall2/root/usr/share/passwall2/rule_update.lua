@@ -58,7 +58,7 @@ local function curl(url, file)
 	local http_code = 0
 	local header_str = ""
 	local args = {
-		"-skL",
+		"-sL",
 		"--retry 3",
 		"--connect-timeout 3",
 		"--max-time 300",
@@ -69,7 +69,7 @@ local function curl(url, file)
 		"-w '\\n%{http_code}'"
 	}
 	if file then
-		args[#args + 1] = "-o " .. file
+		args[#args + 1] = "-o " .. api.util.shellquote(file)
 	end
 	local return_code, result = api.curl_auto(url, nil, args)
 	if result and result ~= "" then

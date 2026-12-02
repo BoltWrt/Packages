@@ -73,7 +73,10 @@ local has_ss_rust = api.is_finded("sslocal")
 local has_ssr = api.is_finded("ssr-local") and api.is_finded("ssr-redir")
 local has_singbox = api.finded_com("sing-box")
 local has_xray = api.finded_com("xray")
-local DEFAULT_ALLOWINSECURE = true
+-- Missing fields (including manually imported links) verify TLS by default.
+-- Explicit link/subscription choices still take precedence; existing UCI nodes
+-- are only changed by the user's ordinary import/subscription update flow.
+local DEFAULT_ALLOWINSECURE = false
 -- Expand each DynamicList row, preserving spaces and ignoring empty or duplicate keywords.
 local function split_filter_keywords(list)
 	local keywords, seen = {}, {}
@@ -540,9 +543,7 @@ local function processData(szType, content, add_mode, group, sub_cfg)
 	local sub_other_type = DEFAULT_OTHER_TYPE
 	local sub_hy_up_mbps, sub_hy_down_mbps
 	if sub_cfg then
-		if sub_cfg.allowInsecure and sub_cfg.allowInsecure ~= "1" then
-			sub_allowinsecure = nil
-		end
+		sub_allowinsecure = sub_cfg.allowInsecure == "1"
 		local ss_type = sub_cfg.ss_type or "global"
 		if ss_type ~= "global" and core_has[ss_type] then
 			sub_ss_type = ss_type
@@ -1754,12 +1755,12 @@ end
 local function curl(url, file, ua, mode, hwid)
 	if not url or url == "" then return 22, 404 end
 	local curl_args = {
-		"-fskL", "--retry 3", "--connect-timeout 3", "-H 'Accept: */*'", "-H 'Accept-Encoding: identity'",
+		"-fsL", "--retry 3", "--connect-timeout 3", "-H 'Accept: */*'", "-H 'Accept-Encoding: identity'",
 		"--dump-header -", "-w '\\n%{http_code}'"
 	}
 	if ua and ua ~= "" and ua ~= "curl" then
 		ua = (ua == "passwall2") and ("passwall2/" .. (api.get_version():match("^([^-]+)") or "")) or ua
-		curl_args[#curl_args + 1] = '--user-agent "' .. ua .. '"'
+		curl_args[#curl_args + 1] = "--user-agent " .. api.util.shellquote(ua)
 	end
 	if hwid == "1" then
 		curl_args[#curl_args + 1] = get_headers()

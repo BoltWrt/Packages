@@ -43,8 +43,11 @@ dst() {
 }
 
 comment() {
-	local name=$(echo $1 | sed 's/ /_/g')
-	echo "-m comment --comment "${name}""
+	# This fragment is also consumed by add_port_rules' eval. Keep diagnostics
+	# to one shell-safe argument; the original remark is retained in the UI/log.
+	local name=$(printf '%s' "$1" | LC_ALL=C tr -c 'a-zA-Z0-9_.:-' '_')
+	[ -n "$name" ] || name=ACL
+	printf '%s\n' "-m comment --comment ${name}"
 }
 
 # Resolves invalid IP addresses for ports exceeding 15; it supports single ports and port ranges.
@@ -256,10 +259,12 @@ add_shunt_t_rule() {
 }
 
 load_acl() {
+	local flag remarks interface tcp_no_redir_ports udp_no_redir_ports tcp_redir_ports udp_redir_ports
+	local client_proxy local_proxy node use node_remarks redir_port
 	log_i18n 1 "Access Control:"
-	acl_node
+	acl_node || return 1
 	for sid in $(jsonfilter -s "${ACL_JSON}" -e '$.acl[*].flag'); do
-		eval local $(cat "${TMP_ACL_PATH}/${sid}/var")
+		. "${TMP_ACL_PATH}/${sid}/var"
 
 		[ -z "$(get_cache_var "node_${node}_gen_shunt_list")" ] && [ -n "${node}" ] && gen_shunt_list "${node}" shunt_list4 shunt_list6
 		[ -n "${use}" ] && local dns_redirect_port=$(get_cache_var "ACL_${use}_dns_port")
@@ -554,7 +559,8 @@ load_acl() {
 			unset msg1
 		}
 		unset dns_redirect_port ipt_tmp
-		unset $(cat "${TMP_ACL_PATH}/${sid}/var" | awk -F '=' '{print $1}' | tr "\n" " ")
+		unset flag remarks interface tcp_no_redir_ports udp_no_redir_ports tcp_redir_ports udp_redir_ports
+		unset client_proxy local_proxy node use node_remarks redir_port
 	done
 }
 
@@ -834,7 +840,7 @@ add_firewall_rule() {
 	ip -6 rule add fwmark ${FWMARK} table 999 priority 999
 	ip -6 route add local ::/0 dev lo table 999
 
-	load_acl
+	load_acl || return 1
 
 	filter_direct_node_list > /dev/null 2>&1 &
 
@@ -961,7 +967,7 @@ get_ip6t_bin() {
 
 start() {
 	[ "$ENABLED_DEFAULT_ACL" == 0 -a "$ENABLED_ACLS" == 0 ] && return
-	add_firewall_rule
+	add_firewall_rule || return 1
 	gen_include
 }
 
