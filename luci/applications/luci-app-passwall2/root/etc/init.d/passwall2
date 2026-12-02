@@ -2,97 +2,160 @@
 
 START=99
 STOP=15
+EXTRA_COMMANDS="status"
+EXTRA_HELP="\tstatus\tShow the latest requested and completed configuration"
 
 . $IPKG_INSTROOT/usr/share/passwall2/utils.sh
 APP_FILE=${APP_PATH}/app.sh
 LOCK_FILE=${LOCK_PATH}/${CONFIG}.lock
+REQUEST_FILE=${LOCK_PATH}/${CONFIG}.request
+RESULT_FILE=${LOCK_PATH}/${CONFIG}.result
 
-set_lock() {
+# Atomic requests are coalesced by one worker. Keep lock inodes to prevent
+# two workers from locking different files after an unlink.
+queue_lock() {
 	mkdir -p "$LOCK_PATH" || return 1
-	command exec 9>"$LOCK_FILE" || return 1
-	flock -xn 9
+	command exec 8>"${LOCK_FILE}.queue" || return 1
+	flock -x 8
 }
 
-set_lock_wait() {
-	mkdir -p "$LOCK_PATH" || return 1
-	command exec 9>"$LOCK_FILE" || return 1
-	flock -x 9
+queue_unlock() {
+	flock -u 8
+	exec 8>&-
 }
 
-unset_lock() {
-	flock -u 9
-	exec 9>&-
+read_request() {
+	request_id=0
+	request_mode=
+	request_reason=
+	[ -f "$REQUEST_FILE" ] || return 0
+	{ read -r request_id; read -r request_mode; read -r request_reason; } < "$REQUEST_FILE"
 }
 
-boot_func() {
-	rm -f ${LOCK_PATH}/${CONFIG}_ready.lock
-	local delay=$(uci -q get ${CONFIG}.@global_delay[0].start_delay || echo 1)
-	if [ "$delay" -gt 0 ]; then
-		log_i18n 0 "Start after a delay of %s seconds!" "${delay}"
-		sleep $delay
-	fi
-	restart boot || return 1
-	touch ${LOCK_PATH}/${CONFIG}_ready.lock
-}
-
-boot() {
-	boot_func >/dev/null 2>&1 &
-}
-
-start() {
-	local action=${2:-$1}
-	[ "$action" = "start" ] && action=
-	set_lock || { log_i18n 0 "The script is already running, do not run it again. Exit."; return 0; }
-	"$APP_FILE" start "$action" 9>&-
-	local status=$?
-	unset_lock
-	return "$status"
-}
-
-stop() {
-	local action=${2:-$1}
-	[ "$action" = "stop" ] && action=
-	set_lock_wait || { log_i18n 0 "Unable to acquire the stop lock. Exiting."; return 1; }
-	"$APP_FILE" stop "$action" 9>&-
-	local status=$?
-	unset_lock
-	return "$status"
-}
-
-restart() {
-	local action=${2:-$1}
-	[ "$action" = "restart" ] && action=
-	set_lock || {
-		log_i18n 0 "The script is already running, do not run it again. Exit."
-		[ "$action" = "boot" ] && return 1
-		return 0
-	}
-	local update_status=1
+wait_updates() {
+	local wanted=$1 update_status i
 	for i in $(seq 1 300); do
+		read_request
+		[ "$request_id" = "$wanted" ] || return 2
 		PASSWALL2_UPDATE_LOCK="${LOCK_PATH}/${CONFIG}_sub_rule.lock" lua -e '
 			local nixio = require "nixio"
 			local file = nixio.open(os.getenv("PASSWALL2_UPDATE_LOCK"), "a")
 			if not file then os.exit(2) end
 			os.exit(file:lock("tlock") and 0 or 1)
-		'
+		' 8>&- 9>&-
 		update_status=$?
-		[ "$update_status" -ne 1 ] && break
+		[ "$update_status" = 0 ] && return 0
+		[ "$update_status" = 1 ] || return 1
+		# Stops and newer configurations cancel this wait on the next iteration.
 		sleep 2
 	done
-	if [ "$update_status" -ne 0 ]; then
-		log_i18n 0 "Failed or timed out waiting for subscription/rule updates. Restart cancelled."
-		unset_lock
+	return 1
+}
+
+config_revision() {
+	local fingerprints
+	fingerprints=$(sha256sum /etc/config/passwall2 /etc/config/dhcp 2>/dev/null) || return 1
+	printf '%s\n' "$fingerprints" | sha256sum | cut -d ' ' -f1
+}
+
+drain_requests() {
+	local completed=0 last_status=0 wanted mode reason update_status revision
+	if [ -f "$RESULT_FILE" ]; then
+		{ read -r completed; read -r last_status; } < "$RESULT_FILE"
+	fi
+	while :; do
+		read_request
+		[ "$request_id" != "$completed" ] || return "$last_status"
+		wanted=$request_id
+		mode=$request_mode
+		reason=$request_reason
+		last_status=0
+		if [ "$mode" != stop ]; then
+			wait_updates "$wanted"
+			update_status=$?
+			[ "$update_status" != 2 ] || continue
+			if [ "$update_status" != 0 ]; then
+				log_i18n 0 "Failed or timed out waiting for subscription/rule updates. Restart cancelled."
+				last_status=1
+			fi
+		fi
+		if [ "$last_status" = 0 ]; then
+			read_request
+			[ "$request_id" = "$wanted" ] || continue
+			case "$mode" in
+				start) "$APP_FILE" start "$reason" 8>&- 9>&- || last_status=$? ;;
+				stop) "$APP_FILE" stop "$reason" 8>&- 9>&- || last_status=$? ;;
+				restart)
+					"$APP_FILE" stop "$reason" 8>&- 9>&- || last_status=$?
+					if [ "$last_status" = 0 ]; then
+						read_request
+						[ "$request_id" = "$wanted" ] || continue
+						"$APP_FILE" start "$reason" 8>&- 9>&- || last_status=$?
+					fi
+					;;
+				*) last_status=1 ;;
+			esac
+		fi
+		completed=$wanted
+		revision=
+		if [ "$last_status" = 0 ]; then revision=$(config_revision) || last_status=1; fi
+		printf '%s\n' "$completed" "$last_status" "$mode" "$revision" > "${RESULT_FILE}.$$" || return 1
+		mv -f "${RESULT_FILE}.$$" "$RESULT_FILE" || return 1
+	done
+}
+
+submit() {
+	local mode=$1 reason=$2 next_id status
+	case "$reason" in boot|cron|monitor|iface) ;; *) reason= ;; esac
+	queue_lock || return 1
+	read_request
+	case "$mode/$reason/$request_mode" in
+		restart/cron/stop|restart/monitor/stop|restart/iface/stop)
+			queue_unlock
+			return 0
+			;;
+	esac
+	case "$request_id" in ''|*[!0-9]*) queue_unlock; return 1 ;; esac
+	next_id=$((request_id + 1))
+	if ! printf '%s\n' "$next_id" "$mode" "$reason" > "${REQUEST_FILE}.$$" ||
+		! mv -f "${REQUEST_FILE}.$$" "$REQUEST_FILE"; then
+		queue_unlock
 		return 1
 	fi
-	"$APP_FILE" stop "$action" 9>&-
-	"$APP_FILE" start "$action" 9>&-
-	local status=$?
-	unset_lock
+	queue_unlock
+	command exec 9>"$LOCK_FILE" || return 1
+	flock -x 9 || { exec 9>&-; return 1; }
+	drain_requests
+	status=$?
+	flock -u 9
+	exec 9>&-
 	return "$status"
 }
 
-reload() {
-	echo "Warning: This service does not support configuration reloading"
-	echo "Performing full restart instead..."
-	restart
+boot_func() {
+	rm -f "${LOCK_PATH}/${CONFIG}_ready.lock"
+	local delay=$(uci -q get ${CONFIG}.@global_delay[0].start_delay || echo 1)
+	if [ "$delay" -gt 0 ]; then
+		log_i18n 0 "Start after a delay of %s seconds!" "${delay}"
+		sleep "$delay"
+	fi
+	restart boot || return 1
+	touch "${LOCK_PATH}/${CONFIG}_ready.lock"
+}
+
+boot() { boot_func >/dev/null 2>&1 & }
+start() { submit start "${2:-$1}"; }
+stop() { submit stop "${2:-$1}"; }
+restart() { submit restart "${2:-$1}"; }
+reload() { restart; }
+
+status() {
+	local completed=0 result=1 mode revision
+	read_request
+	if [ -f "$RESULT_FILE" ]; then
+		{ read -r completed; read -r result; read -r mode; read -r revision; } < "$RESULT_FILE"
+	fi
+	printf 'requested=%s completed=%s result=%s mode=%s config_sha256=%s\n' \
+		"$request_id" "$completed" "$result" "$mode" "$revision"
+	[ "$request_id" != 0 ] && [ "$request_id" = "$completed" ] && [ "$result" = 0 ]
 }

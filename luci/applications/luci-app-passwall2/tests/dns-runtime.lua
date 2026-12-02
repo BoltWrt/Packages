@@ -19,8 +19,8 @@ end
 local function load_helper(options)
 	options = options or {}
 	local disk = {
-		dhcp = {server = copy(options.servers), noresolv = options.noresolv},
-		passwall2 = {dnsmasq_servers = copy(options.backup)}
+		dhcp = copy(options.dhcp or {server = copy(options.servers), noresolv = options.noresolv}),
+		passwall2 = copy(options.state or {dnsmasq_servers = copy(options.backup)})
 	}
 	local pending, commits, logs = {}, {}, {}
 	local restarts = 0
@@ -189,6 +189,66 @@ test("stretch selects a valid resolver fallback without RPC writes", function()
 		assert(disk.dhcp.resolvfile == (size and size > 0 and
 			"/tmp/resolv.conf.d/resolv.conf.auto" or "/tmp/resolv.conf.auto"))
 	end
+end)
+
+test("disabled startup recovers an interrupted DNS transaction", function()
+	local env, disk, _, restarts = load_helper({dhcp = {dns_redirect = "0", addnmount = {"/user", "/tmp/etc/passwall2/acl/acl_default_dnsmasq.d"}},
+		state = {dnsmasq_servers = {"8.8.8.8"}, dnsmasq_dns_redirect = "1"}})
+	assert(env.recover({}))
+	equal(disk.dhcp.server, {"8.8.8.8"})
+	equal(disk.dhcp.addnmount, {"/user"})
+	assert(disk.dhcp.dns_redirect == "1" and next(disk.passwall2) == nil and restarts() == 1)
+	assert(env.recover({}) and restarts() == 1)
+end)
+
+test("resolver fallback is reversible and a later user change is retained", function()
+	for _, user_change in ipairs({false, true}) do
+		local env, disk = load_helper({dhcp = {noresolv = "1", resolvfile = "/user/original"}})
+		assert(env.stretch())
+		assert(disk.passwall2.dnsmasq_noresolv == "1")
+		if user_change then disk.dhcp.resolvfile = "/user/new" end
+		assert(env.release({}))
+		assert(disk.dhcp.resolvfile == (user_change and "/user/new" or "/user/original"))
+		assert(disk.dhcp.noresolv == (not user_change and "1" or nil))
+		assert(next(disk.passwall2) == nil)
+	end
+end)
+
+test("release failure retains ownership and succeeds on a later invocation", function()
+	local env, disk = load_helper({dhcp = {dns_redirect = "0"}, state = {dnsmasq_dns_redirect = "1"},
+		fail_commit = function(name) return name == "dhcp" end})
+	assert(env.release({}) == false)
+	assert(disk.passwall2.dnsmasq_dns_redirect == "1" and disk.dhcp.dns_redirect == "0")
+	local retry, restored = load_helper({dhcp = disk.dhcp, state = disk.passwall2})
+	assert(retry.release({}))
+	assert(restored.dhcp.dns_redirect == "1" and next(restored.passwall2) == nil)
+end)
+
+test("redirect acquisition reports restart failure and can be released", function()
+	local env, disk = load_helper({dhcp = {dns_redirect = "1"}, restart_status = 1})
+	assert(env.begin({}) == false)
+	assert(disk.passwall2.dnsmasq_dns_redirect == "1" and disk.dhcp.dns_redirect == "0")
+	local retry, restored = load_helper({dhcp = disk.dhcp, state = disk.passwall2})
+	assert(retry.release({}))
+	assert(restored.dhcp.dns_redirect == "1" and next(restored.passwall2) == nil)
+end)
+
+test("managed DNS mount is idempotent and unrelated mounts survive", function()
+	local path = "/tmp/etc/passwall2/acl/acl_default_dnsmasq.d"
+	local env, disk = load_helper({dhcp = {addnmount = {"/user"}}})
+	assert(env.logic_restart({TMP_DNSMASQ_PATH = path}))
+	assert(env.logic_restart({TMP_DNSMASQ_PATH = path}))
+	equal(disk.dhcp.addnmount, {"/user", path})
+	assert(env.logic_restart({TMP_DNSMASQ_PATH = "/unrelated"}) == false)
+	assert(env.release({}))
+	equal(disk.dhcp.addnmount, {"/user"})
+end)
+
+test("mount-only interrupted state also refreshes running dnsmasq", function()
+	local env, disk, _, restarts = load_helper({dhcp = {addnmount = {"/user", "/tmp/etc/passwall2/acl/acl_default_dnsmasq.d"}}})
+	assert(env.recover({}))
+	equal(disk.dhcp.addnmount, {"/user"})
+	assert(restarts() == 1)
 end)
 
 print("PASS " .. count .. " DNS runtime regression cases")

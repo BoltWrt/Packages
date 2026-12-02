@@ -79,15 +79,94 @@ local function restore_servers()
 	return uci:delete(c_config, "@global[0]", "dnsmasq_servers") and uci:commit(c_config)
 end
 
+local function set_option(config, option, value)
+	local section = config == "dhcp" and "@dnsmasq[0]" or "@global[0]"
+	if value == nil then
+		return uci:get(config, section, option) == nil or uci:delete(config, section, option)
+	end
+	return uci:set(config, section, option, value)
+end
+
+-- Runtime ownership is recorded before changing DHCP. Keep it until DHCP has
+-- been restored so a failed stop or power loss can be recovered at next boot.
+local function restore_settings()
+	uci:unload("dhcp")
+	local redirect = uci:get(c_config, "@global[0]", "dnsmasq_dns_redirect")
+	local noresolv = uci:get(c_config, "@global[0]", "dnsmasq_noresolv")
+	if not redirect and not noresolv then return true end
+	if redirect and uci:get("dhcp", "@dnsmasq[0]", "dns_redirect") == "0" then
+		if not set_option("dhcp", "dns_redirect", redirect) then return false end
+	end
+	if noresolv and uci:get("dhcp", "@dnsmasq[0]", "noresolv") == nil
+		and uci:get("dhcp", "@dnsmasq[0]", "resolvfile") == uci:get(c_config, "@global[0]", "dnsmasq_runtime_resolvfile") then
+		local original = uci:get(c_config, "@global[0]", "dnsmasq_resolvfile")
+		if not (set_option("dhcp", "noresolv", noresolv)
+			and set_option("dhcp", "resolvfile", original ~= "" and original or nil)) then return false end
+	end
+	if not uci:commit("dhcp") then return false end
+	for _, option in ipairs({"dnsmasq_dns_redirect", "dnsmasq_noresolv", "dnsmasq_resolvfile", "dnsmasq_runtime_resolvfile"}) do
+		if not set_option(c_config, option, nil) then return false end
+	end
+	return uci:commit(c_config)
+end
+
+local function mount_path(var, add)
+	local path = var["TMP_DNSMASQ_PATH"] or "/tmp/etc/passwall2/acl/acl_default_dnsmasq.d"
+	-- This lifecycle owns one mount; never consume an arbitrary caller path.
+	if path ~= "/tmp/etc/passwall2/acl/acl_default_dnsmasq.d" then return false end
+	uci:unload("dhcp")
+	local current = get_servers("dhcp", "@dnsmasq[0]", "addnmount")
+	local values, found = {}, false
+	for _, value in ipairs(current) do
+		if value == path then found = true else values[#values + 1] = value end
+	end
+	if found == add then return true end
+	if add then values[#values + 1] = path end
+	return set_option("dhcp", "addnmount", #values > 0 and values or nil) and uci:commit("dhcp")
+end
+
+function recover(var)
+	local pending = #get_servers(c_config, "@global[0]", "dnsmasq_servers") > 0
+		or uci:get(c_config, "@global[0]", "dnsmasq_dns_redirect") ~= nil
+		or uci:get(c_config, "@global[0]", "dnsmasq_noresolv") ~= nil
+	for _, path in ipairs(get_servers("dhcp", "@dnsmasq[0]", "addnmount")) do
+		if path == "/tmp/etc/passwall2/acl/acl_default_dnsmasq.d" then pending = true end
+	end
+	if not (restore_servers() and restore_settings() and mount_path(var, false)) then
+		api.log(0, "Failed to recover dnsmasq runtime settings; recovery state retained.")
+		return false
+	end
+	if pending then return restart({LOG = "0"}) end
+	return true
+end
+
+function begin(var)
+	if uci:get("dhcp", "@dnsmasq[0]", "dns_redirect") ~= "1" then return true end
+	if not (set_option(c_config, "dnsmasq_dns_redirect", "1") and uci:commit(c_config)
+		and set_option("dhcp", "dns_redirect", "0") and uci:commit("dhcp")) then
+		api.log(0, "Failed to prepare dnsmasq redirect settings.")
+		return false
+	end
+	return restart(var)
+end
+
+function release(var)
+	if not (restore_servers() and restore_settings() and mount_path(var, false)) then
+		api.log(0, "Failed to release dnsmasq runtime settings; recovery state retained.")
+		return false
+	end
+	return restart(var)
+end
+
 function stretch()
 	if uci:get("dhcp", "@dnsmasq[0]", "noresolv") ~= "1" then
-		return
+		return true
 	end
 	local servers = merge_servers(get_servers("dhcp", "@dnsmasq[0]", "server"),
 		get_servers(c_config, "@global[0]", "dnsmasq_servers"))
 	for _, server in ipairs(servers) do
 		if not server:find("/", 1, true) then
-			return
+			return true
 		end
 	end
 
@@ -102,29 +181,43 @@ function stretch()
 	else
 		resolvfile = "/tmp/resolv.conf.auto"
 	end
-	if not (uci:delete("dhcp", "@dnsmasq[0]", "noresolv")
+	if not (set_option(c_config, "dnsmasq_noresolv", "1")
+		and set_option(c_config, "dnsmasq_resolvfile", uci:get("dhcp", "@dnsmasq[0]", "resolvfile") or "")
+		and set_option(c_config, "dnsmasq_runtime_resolvfile", resolvfile) and uci:commit(c_config)
+		and uci:delete("dhcp", "@dnsmasq[0]", "noresolv")
 		and uci:set("dhcp", "@dnsmasq[0]", "resolvfile", resolvfile) and uci:commit("dhcp")) then
 		api.log(0, "Failed to update dnsmasq resolver settings.")
+		return false
 	end
+	return true
 end
 
 function restart(var)
 	local LOG = var["LOG"]
-	sys.call("/etc/init.d/dnsmasq restart >/dev/null 2>&1")
+	if sys.call("/etc/init.d/dnsmasq restart >/dev/null 2>&1") ~= 0 then
+		api.log(0, "Failed to restart dnsmasq service.")
+		return false
+	end
 	if LOG == "1" then
 		api.log(0, api.i18n.translate("Restart dnsmasq service."))
 	end
+	return true
 end
 
 function logic_restart(var)
+	if var["TMP_DNSMASQ_PATH"] and not mount_path(var, true) then
+		api.log(0, "Failed to attach dnsmasq runtime configuration.")
+		return false
+	end
 	local default_dns = api.get_cache_var("DEFAULT_DNS")
 	if default_dns and not prepare_servers() then
 		api.log(0, "Failed to prepare dnsmasq upstreams.")
-		return
+		return false
 	end
 
 	local status = sys.call("/etc/init.d/dnsmasq restart >/dev/null 2>&1")
-	if default_dns and not restore_servers() then
+	local restored = not default_dns or restore_servers()
+	if not restored then
 		api.log(0, "Failed to restore dnsmasq upstreams.")
 	end
 	if status ~= 0 then
@@ -132,6 +225,7 @@ function logic_restart(var)
 	elseif var["LOG"] == "1" then
 		api.log(0, api.i18n.translate("Restart dnsmasq service."))
 	end
+	return status == 0 and restored
 end
 
 function copy_instance(var)
@@ -376,6 +470,9 @@ function add_rule(var)
 end
 
 _G.stretch = stretch
+_G.begin = begin
+_G.recover = recover
+_G.release = release
 _G.restart = restart
 _G.logic_restart = logic_restart
 _G.copy_instance = copy_instance
@@ -388,6 +485,6 @@ if arg[1] then
 		if arg[2] then
 			var = jsonc.parse(arg[2])
 		end
-		func(var or {})
+		if func(var or {}) == false then os.exit(1) end
 	end
 end

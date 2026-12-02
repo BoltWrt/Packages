@@ -71,7 +71,7 @@ run_xray() {
 	local flag node redir_port socks_address socks_port socks_username socks_password http_address http_port http_username http_password
 	local dns_listen_port direct_dns_query_strategy remote_dns_protocol remote_dns_udp_server remote_dns_udp_port remote_dns_tcp_server remote_dns_tcp_port remote_dns_doh remote_dns_client_ip remote_dns_detour remote_fakedns remote_dns_query_strategy dns_cache
 	local loglevel log_file config_file
-	eval_set_val $@
+	eval_set_val "$@" || return 1
 	node_protocol=$(config_n_get $node protocol)
 	[ -n "$log_file" ] || local log_file="/dev/null"
 	[ -z "$loglevel" ] && local loglevel=$(config_n_get @global[0] loglevel "warning")
@@ -206,7 +206,7 @@ run_singbox() {
 	local flag node redir_port socks_address socks_port socks_username socks_password http_address http_port http_username http_password
 	local dns_listen_port direct_dns_query_strategy remote_dns_protocol remote_dns_udp_server remote_dns_udp_port remote_dns_tcp_server remote_dns_tcp_port remote_dns_doh remote_dns_client_ip remote_dns_detour remote_fakedns remote_dns_query_strategy remote_rewrite_ttl dns_cache
 	local loglevel log_file config_file
-	eval_set_val $@
+	eval_set_val "$@" || return 1
 	local type=$(echo $(config_n_get $node type) | tr 'A-Z' 'a-z')
 	[ -z "$type" ] && return 1
 	node_protocol=$(config_n_get $node protocol)
@@ -358,7 +358,7 @@ run_singbox() {
 
 run_socks() {
 	local flag node bind socks_port config_file http_port http_config_file relay_port log_file no_run
-	eval_set_val $@
+	eval_set_val "$@" || return 1
 	[ -n "$config_file" ] && [ -z "$(echo ${config_file} | grep $TMP_PATH)" ] && config_file=$TMP_PATH/$config_file
 	[ -n "$http_port" ] || http_port=0
 	[ -n "$http_config_file" ] && [ -z "$(echo ${http_config_file} | grep $TMP_PATH)" ] && http_config_file=$TMP_PATH/$http_config_file
@@ -523,7 +523,7 @@ run_socks() {
 
 socks_node_switch() {
 	local flag new_node
-	eval_set_val $@
+	eval_set_val "$@" || return 1
 	[ -n "$flag" ] && [ -n "$new_node" ] && {
 		local suffix pf filename
 		# Kill the SS plugin process
@@ -740,7 +740,7 @@ start_haproxy() {
 
 run_copy_dnsmasq() {
 	local flag listen_port local_dns tun_dns default_dns
-	eval_set_val $@
+	eval_set_val "$@" || return 1
 	local dnsmasq_conf="${TMP_ACL_PATH}/${flag}_dnsmasq.conf"
 	local dnsmasq_conf_path="${TMP_ACL_PATH}/${flag}_dnsmasq.d"
 	local dnsmasq_pid="${TMP_ACL_PATH}/${flag}_dnsmasq.pid"
@@ -768,15 +768,15 @@ run_copy_dnsmasq() {
 
 run_ipset_dns_server() {
 	if [ -n "$(first_type chinadns-ng)" ]; then
-		run_ipset_chinadns_ng $@
+		run_ipset_chinadns_ng "$@"
 	else
-		run_ipset_dnsmasq $@
+		run_ipset_dnsmasq "$@"
 	fi
 }
 
 run_ipset_chinadns_ng() {
 	local listen_port proto server_dns ipset nftset config_file
-	eval_set_val $@
+	eval_set_val "$@" || return 1
 	[ ! -s "$TMP_ACL_PATH/vpslist" ] && {
 		node_servers=$(uci show "${CONFIG}" | grep -E "(.address=|.download_address=)" | cut -d "'" -f 2)
 		hosts_foreach "node_servers" host_from_url | grep '[a-zA-Z]$' | sort -u | grep -v "engage.cloudflareclient.com" > $TMP_ACL_PATH/vpslist
@@ -808,7 +808,7 @@ run_ipset_chinadns_ng() {
 
 run_ipset_dnsmasq() {
 	local listen_port server_dns ipset nftset cache_size dns_forward_max config_file
-	eval_set_val $@
+	eval_set_val "$@" || return 1
 	cat <<-EOF > $config_file
 		port=${listen_port}
 		no-poll
@@ -826,23 +826,17 @@ run_ipset_dnsmasq() {
 }
 
 acl_node() {
-	[ "$(uci -q get dhcp.@dnsmasq[0].dns_redirect)" == "1" ] && {
-		uci -q set ${CONFIG}.@global[0].dnsmasq_dns_redirect='1'
-		uci -q commit ${CONFIG}
-		uci -q set dhcp.@dnsmasq[0].dns_redirect='0'
-		uci -q commit dhcp
-
-		json_init
-		json_add_string "LOG" "0"
-		lua $APP_PATH/helper_dnsmasq.lua restart "$(json_dump)"
-	}
+	lua "$APP_PATH/helper_dnsmasq.lua" begin || return 1
 	local run_func
 	[ -n "${XRAY_BIN}" ] && run_func="run_xray"
 	[ -n "${SINGBOX_BIN}" ] && run_func="run_singbox"
 	for nid in $(jsonfilter -s "${ACL_JSON}" -e '$.node_order[*]'); do
 		[ ! -f ${TMP_ACL_PATH}/acl_node_${nid} ] && continue
-		local _var=$(cat ${TMP_ACL_PATH}/acl_node_${nid} 2>/dev/null)
-		eval local ${_var}
+		local _var=$(cat "${TMP_ACL_PATH}/acl_node_${nid}" 2>/dev/null)
+		# The ACL compiler emits shell-quoted assignments. Parse them once, then
+		# pass the resulting argv as data to the core runners.
+		eval "local ${_var}"
+		eval "set -- ${_var}"
 		local type=$(echo $(config_n_get $node type) | tr 'A-Z' 'a-z')
 		[ -n "${type}" ] || continue
 		if [ "${type}" = "xray" ] && [ -n "${XRAY_BIN}" ]; then
@@ -850,7 +844,7 @@ acl_node() {
 		elif [ "${type}" = "sing-box" ] && [ -n "${SINGBOX_BIN}" ]; then
 			run_func="run_singbox"
 		fi
-		${run_func} ${_var}
+		${run_func} "$@"
 		local status=$?
 		if [ "$status" != 0 ]; then
 			log_i18n 2 "[%s] process %s error, skip this transparent proxy!" "${node}" "${config_file}"
@@ -870,7 +864,7 @@ acl_node() {
 			if [ "${run_new_dnsmasq}" != "1" ]; then
 				#Rewrite the default DNS service configuration
 				#Modify the default dnsmasq service
-				lua $APP_PATH/helper_dnsmasq.lua stretch
+				lua "$APP_PATH/helper_dnsmasq.lua" stretch || return 1
 				json_init
 				json_add_string "FLAG" "${flag}"
 				json_add_string "TMP_DNSMASQ_PATH" "${DEFAULT_DNSMASQ_CONF_PATH}"
@@ -880,11 +874,8 @@ acl_node() {
 				json_add_string "TUN_DNS" "${DNSMASQ_TUN_DNS}"
 				json_add_string "NFTFLAG" "${nftflag:-0}"
 				json_add_string "NO_LOGIC_LOG" "${NO_LOGIC_LOG:-0}"
-				lua $APP_PATH/helper_dnsmasq.lua add_rule "$(json_dump)"
-				uci -q add_list dhcp.@dnsmasq[0].addnmount=${DEFAULT_DNSMASQ_CONF_PATH}
-				uci -q commit dhcp
-
-				lua $APP_PATH/helper_dnsmasq.lua logic_restart
+				lua "$APP_PATH/helper_dnsmasq.lua" add_rule "$(json_dump)" || return 1
+				lua "$APP_PATH/helper_dnsmasq.lua" logic_restart "$(json_dump)" || return 1
 			fi
 		fi
 		[ "${run_new_dnsmasq}" == "1" ] && {
@@ -900,12 +891,14 @@ acl_node() {
 }
 
 start() {
-	busybox pgrep -f ${TMP_PATH}/bin > /dev/null 2>&1 && {
+	if [ -s "$TMP_PATH/var" ] || busybox pgrep -f ${TMP_PATH}/bin > /dev/null 2>&1; then
 		logger -t PW2-RESTART "Upgrade or overload residue is detected, and the subprocess is being called to perform complete cleaning..."
-		(stop "$1")
+		(stop "$1") || return 1
 		sleep 2
-	}
+	fi
 	mkdir -p /tmp/etc /tmp/log $TMP_PATH $TMP_BIN_PATH $TMP_SCRIPT_FUNC_PATH $TMP_ROUTE_PATH $TMP_ACL_PATH $TMP_PATH2
+	# Also recover an interrupted DNS transaction when proxying is now disabled.
+	lua "$APP_PATH/helper_dnsmasq.lua" recover || return 1
 	get_config
 	export V2RAY_LOCATION_ASSET=$(config_n_get @global_rules[0] v2ray_location_asset "/usr/share/v2ray/")
 	export XRAY_LOCATION_ASSET=$V2RAY_LOCATION_ASSET
@@ -927,8 +920,13 @@ start() {
 			ENABLED_DEFAULT_ACL=0
 			ENABLED_ACLS=0
 		else
-			source $APP_PATH/${USE_TABLES}.sh start
+			# Cleanup must know the backend even if rule installation is partial.
 			set_cache_var "USE_TABLES" "$USE_TABLES"
+			if ! source "$APP_PATH/${USE_TABLES}.sh" start; then
+				# The sourced firewall backend defines its own stop() function.
+				"$APP_PATH/app.sh" stop "$1"
+				return 1
+			fi
 		fi
 	}
 	set_cache_var "ENABLED_DEFAULT_ACL" "$ENABLED_DEFAULT_ACL"
@@ -964,6 +962,7 @@ start() {
 }
 
 stop() {
+	local dns_status=0
 	clean_log
 	eval_cache_var
 	[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh stop
@@ -987,29 +986,13 @@ stop() {
 	rm -rf $DEFAULT_DNSMASQ_CONF
 	rm -rf $DEFAULT_DNSMASQ_CONF_PATH
 	[ "1" = "1" ] && {
-		#restore logic
-		bak_dnsmasq_dns_redirect=$(config_n_get @global[0] dnsmasq_dns_redirect)
-		[ -n "${bak_dnsmasq_dns_redirect}" ] && {
-			uci -q set dhcp.@dnsmasq[0].dns_redirect="${bak_dnsmasq_dns_redirect}"
-			uci -q commit dhcp
-			uci -q delete ${CONFIG}.@global[0].dnsmasq_dns_redirect
-			uci -q commit ${CONFIG}
-		}
-		if [ -z "${ACL_default_dns_port}" ] || [ -n "${bak_dnsmasq_dns_redirect}" ]; then
-			uci -q del_list dhcp.@dnsmasq[0].addnmount="${DEFAULT_DNSMASQ_CONF_PATH}"
-			uci -q commit dhcp
-
-			json_init
-			json_add_string "LOG" "0"
-			lua $APP_PATH/helper_dnsmasq.lua restart "$(json_dump)"
-		fi
+		lua "$APP_PATH/helper_dnsmasq.lua" release || dns_status=1
 		[ -n "${bak_bridge_nf_ipt}" ] && sysctl -w net.bridge.bridge-nf-call-iptables=${bak_bridge_nf_ipt} >/dev/null 2>&1
 		[ -n "${bak_bridge_nf_ip6t}" ] && sysctl -w net.bridge.bridge-nf-call-ip6tables=${bak_bridge_nf_ip6t} >/dev/null 2>&1
 	}
 	rm -rf $TMP_PATH
-	rm -f ${LOCK_PATH}/${CONFIG}_monitor*
 	log_i18n 0 "Clearing and closing related programs and cache complete."
-	exit 0
+	exit "$dns_status"
 }
 
 get_direct_dns() {
@@ -1089,12 +1072,12 @@ case $arg1 in
 run_socks)
 	get_direct_dns
 	QUEUE_RUN=0
-	run_socks $@
+	run_socks "$@"
 	;;
 socks_node_switch)
 	get_direct_dns
 	QUEUE_RUN=0
-	socks_node_switch $@
+	socks_node_switch "$@"
 	;;
 start)
 	start "$@"
