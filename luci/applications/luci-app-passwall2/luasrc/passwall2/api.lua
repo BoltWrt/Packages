@@ -358,11 +358,11 @@ function resolve_domain(domain, dns)
 end
 
 function curl_base(url, file, args, gid)
-	if not args then args = {} end
+	args = clone(args or {})
 	if file then
-		args[#args + 1] = "-o " .. file
+		args[#args + 1] = "-o " .. util.shellquote(file)
 	end
-	local cmd = string.format('curl %s "%s"', table_join(args), url)
+	local cmd = "curl " .. table_join(args) .. " --url " .. util.shellquote(url)
 	if gid then return exec_call_as_gid(cmd, gid) end
 	return exec_call(cmd)
 end

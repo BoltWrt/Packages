@@ -728,83 +728,68 @@ function com_version(comname)
 	http_write_json_ok(version)
 end
 
-local backup_files = {
-	"/etc/config/passwall2",
-	"/etc/config/passwall2_server",
-	"/usr/share/passwall2/domains_excluded"
-}
+local function backup_post()
+	if http.getenv("REQUEST_METHOD") ~= "POST" then
+		http.status(405, "Method Not Allowed")
+		return false
+	end
+	if (tonumber(http.getenv("CONTENT_LENGTH")) or 0) > 100000 then
+		http.status(413, "Payload Too Large")
+		return false
+	end
+	return luci.dispatcher.test_post_security()
+end
 
 function create_backup()
-	local date = os.date("%y%m%d%H%M")
-	local tar_file = "/tmp/passwall2-" .. date .. "-backup.tar.gz"
-	fs.remove(tar_file)
-	local cmd = "tar -czf " .. tar_file .. " " .. table.concat(backup_files, " ")
-	api.sys.call(cmd)
-	http.header("Content-Disposition", "attachment; filename=passwall2-" .. date .. "-backup.tar.gz")
-	http.header("X-Backup-Filename", "passwall2-" .. date .. "-backup.tar.gz")
+	if not backup_post() then return end
+	local ok, backup = pcall(function() return require("luci.passwall2.backup").default().create() end)
+	if not ok then
+		http.status(500, "Backup Failed")
+		http_write_json({status="error", message=tostring(backup)})
+		return
+	end
+	local filename = "passwall2-" .. os.date("%y%m%d%H%M") .. "-backup.tar.gz"
+	local file = io.open(backup.path, "rb")
+	if not file then
+		backup.cleanup()
+		http.status(500, "Backup Failed")
+		return
+	end
+	http.header("Content-Disposition", "attachment; filename=" .. filename)
+	http.header("X-Backup-Filename", filename)
 	http.prepare_content("application/octet-stream")
-	http.write(fs.readfile(tar_file))
-	fs.remove(tar_file)
+	pcall(function()
+		while true do
+			local bytes = file:read(65536)
+			if not bytes then break end
+			http.write(bytes)
+		end
+	end)
+	file:close()
+	backup.cleanup()
 end
 
 function restore_backup()
-	local result = { status = "error", message = "unknown error" }
-	local ok, err = pcall(function()
-		local filename = http.formvalue("filename")
-		local chunk = http.formvalue("chunk")
-		local chunk_index = tonumber(http.formvalue("chunk_index") or "-1")
-		local total_chunks = tonumber(http.formvalue("total_chunks") or "-1")
-		if not filename then
-			result = { status = "error", message = "Missing filename" }
-			return
+	if not backup_post() then return end
+	local ok, result = pcall(function()
+		local request = {}
+		for _, name in ipairs({"upload_id", "chunk", "chunk_index", "total_chunks", "total_size"}) do
+			request[name] = http.formvalue(name)
 		end
-		if not chunk then
-			result = { status = "error", message = "Missing chunk data" }
-			return
-		end
-		local file_path = "/tmp/" .. filename
-		local decoded = nixio.bin.b64decode(chunk)
-		if not decoded then
-			result = { status = "error", message = "Base64 decode failed" }
-			return
-		end
-		local fp = io.open(file_path, "a+")
-		if not fp then
-			result = { status = "error", message = "Failed to open file: " .. file_path }
-			return
-		end
-		fp:write(decoded)
-		fp:close()
-		if chunk_index + 1 == total_chunks then
-			uci:revert(c_config)
-			api.sys.call("echo '' > /tmp/log/passwall2.log")
-			api.log(0, string.format(" * PassWall2 %s", i18n.translate("Configuration file uploaded successfully…")))
-			local temp_dir = '/tmp/passwall2_bak'
-			api.sys.call("mkdir -p " .. temp_dir)
-			if api.sys.call("tar -xzf " .. file_path .. " -C " .. temp_dir) == 0 then
-				for _, backup_file in ipairs(backup_files) do
-					local temp_file = temp_dir .. backup_file
-					if fs.access(temp_file) then
-						api.sys.call("cp -f " .. temp_file .. " " .. backup_file)
-					end
-				end
-				api.log(0, string.format(" * PassWall2 %s", i18n.translate("Configuration restored successfully…")))
-				api.log(0, string.format(" * PassWall2 %s", i18n.translate("Service restarting…")))
-				luci.sys.call('/etc/init.d/passwall2 restart > /dev/null 2>&1 &')
-				luci.sys.call('/etc/init.d/passwall2_server restart > /dev/null 2>&1 &')
-				result = { status = "success", message = "Upload completed", path = file_path }
-			else
-				api.log(0, string.format(" * PassWall2 %s", i18n.translate("Configuration file decompression failed, please try again!")))
-				result = { status = "error", message = "Decompression failed" }
-			end
-			api.sys.call("rm -rf " .. temp_dir)
-			fs.remove(file_path)
-		else
-			result = { status = "success", message = "Chunk received" }
-		end
+		-- test_post_security has authenticated this session's private CSRF token.
+		return require("luci.passwall2.backup").default().receive(request, http.formvalue("token"))
 	end)
 	if not ok then
-		result = { status = "error", message = tostring(err) }
+		http_write_json({status="error", message=tostring(result)})
+		return
+	end
+	if result.complete then
+		uci:revert(c_config)
+		uci:revert("passwall2_server")
+		api.log(0, string.format(" * PassWall2 %s", i18n.translate("Configuration restored successfully…")))
+		api.log(0, string.format(" * PassWall2 %s", i18n.translate("Service restarting…")))
+		luci.sys.call('/etc/init.d/passwall2 restart > /dev/null 2>&1 &')
+		luci.sys.call('/etc/init.d/passwall2_server restart > /dev/null 2>&1 &')
 	end
 	http_write_json(result)
 end

@@ -276,10 +276,14 @@ add_shunt_t_rule() {
 }
 
 load_acl() {
+	local flag remarks interface tcp_no_redir_ports udp_no_redir_ports tcp_redir_ports udp_redir_ports
+	local client_proxy local_proxy node use node_remarks redir_port
 	log_i18n 1 "Access Control:"
-	acl_node
+	acl_node || return 1
 	for sid in $(jsonfilter -s "${ACL_JSON}" -e '$.acl[*].flag'); do
-		eval $(cat "${TMP_ACL_PATH}/${sid}/var")
+		. "${TMP_ACL_PATH}/${sid}/var"
+		# Remarks are data in both the shell assignments and nft's own grammar.
+		remarks=$(printf '%s' "$remarks" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n\r' '  ')
 
 		[ -z "$(get_cache_var "node_${node}_gen_shunt_list")" ] && [ -n "${node}" ] && gen_shunt_list "${node}" shunt_list4 shunt_list6
 		[ -n "${use}" ] && local dns_redirect_port=$(get_cache_var "ACL_${use}_dns_port")
@@ -435,7 +439,8 @@ load_acl() {
 					unset _iprange
 				elif [ -n "$(echo ${i} | grep '^ipset:')" ]; then
 					_ipset=$(echo ${i} | sed 's#ipset:##g')
-					_ipt_source="${_ipt_source}ip daddr @${_ipset}"
+					_ipt_source="${_ipt_source}ip saddr @${_ipset}"
+					_ipv4="1"
 					msg="${msg}Nftset$(i18n "[%s]," "${_ipset}")"
 					unset _ipset
 				elif [ -n "$(echo ${i} | grep '^ip:')" ]; then
@@ -558,7 +563,8 @@ load_acl() {
 			unset msg1
 		}
 		unset dns_redirect_port
-		unset $(cat "${TMP_ACL_PATH}/${sid}/var" | awk -F '=' '{print $1}' | tr "\n" " ")
+		unset flag remarks interface tcp_no_redir_ports udp_no_redir_ports tcp_redir_ports udp_redir_ports
+		unset client_proxy local_proxy node use node_remarks redir_port
 	done
 }
 
@@ -880,7 +886,7 @@ add_firewall_rule() {
 		ip -6 route add local ::/0 dev lo table 999
 	}
 
-	load_acl
+	load_acl || return 1
 
 	filter_direct_node_list > /dev/null 2>&1 &
 
@@ -966,7 +972,7 @@ gen_include() {
 
 start() {
 	[ "$ENABLED_DEFAULT_ACL" == 0 -a "$ENABLED_ACLS" == 0 ] && return
-	add_firewall_rule
+	add_firewall_rule || return 1
 	gen_include
 }
 

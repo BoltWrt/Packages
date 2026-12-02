@@ -6,6 +6,7 @@ local sys = api.sys
 local fs = api.fs
 local i18n = api.i18n
 local log = api.log
+local shellquote = api.util.shellquote
 local uci, uci_get, uci_set, uci_del, uci_foreach, uci_save = api.uci, api.uci_get_c, api.uci_set_c, api.uci_del_c, api.uci_foreach_c, api.uci_save_c
 
 local VAR = {} -- Set VAR
@@ -18,7 +19,7 @@ local L = {
 
 function add_args(t, k, v)
 	if not t or not k or not v then return end
-	table.insert(t, k .. "=" .. '"' .. v .. '"')
+	table.insert(t, k .. "=" .. shellquote(tostring(v)))
 end
 
 function init_acl()
@@ -69,6 +70,10 @@ function init_acl()
 			if o.enabled == "1" then
 				local legacy_acl = o.boltwrt_401_legacy_acl == "1"
 				if legacy_acl and o.mode == "2" and (uci_get("@global[0]", "enabled") ~= "1" or not D.use) then return end
+				if o.mode == "2" and not D.use then
+					log(1, "Skipping ACL " .. o[".name"] .. ": the global proxy node is unavailable.")
+					return
+				end
 				acl_num = acl_num + 1
 				local a = {}
 				a.flag = o[".name"]
@@ -94,10 +99,12 @@ function init_acl()
 					local U = L.node[D.use]
 					if U.enabled == "0" then
 						U.enabled = "1"
+						L.node_order[#L.node_order + 1] = D.use
 						D.local_proxy = "0"
 						D.client_proxy = "0"
 					end
 					a.use = D.use
+					a.node = nil
 				end
 				if legacy_acl and o.mode == "1" and o.node == D.node and uci_get("@global[0]", "enabled") == "1" then
 					a.use = D.use
@@ -149,20 +156,20 @@ function acl_app(l)
 	for i, v in ipairs(l.acl) do
 		local sid = v.flag
 		local acl_path = api.TMP_ACL_PATH .. "/" .. sid
-		sys.call("mkdir -p " .. acl_path)
-		local out = io.open(acl_path .. "/var", "a")
+		fs.mkdirr(acl_path)
+		local out = io.open(acl_path .. "/var", "w")
 		for k2, v2 in pairs(v) do
 			if type(v2) == "string" then
-				out:write(k2 .. "=" .. '"' .. v2 .. '"' .. "\n")
+				out:write(k2 .. "=" .. shellquote(v2) .. "\n")
 			end
 		end
 		if v.use then
 			local node = l.node[v.use]
 			if node.config then
-				out:write("node" .. "=" .. '"' .. node.config[".name"] .. '"' .. "\n")
-				out:write("node_remarks" .. "=" .. '"' .. node.config.remarks .. '"' .. "\n")
+				out:write("node=" .. shellquote(node.config[".name"]) .. "\n")
+				out:write("node_remarks=" .. shellquote(node.config.remarks or "") .. "\n")
 			end
-			out:write("redir_port" .. "=" .. '"' .. node.redir_port .. '"' .. "\n")
+			out:write("redir_port=" .. shellquote(tostring(node.redir_port)) .. "\n")
 		end
 		out:close()
 		local source_list = "any"
@@ -187,7 +194,7 @@ function acl_app(l)
 			end
 		end
 		if #source_list > 0 then
-			local out = io.open(acl_path .. "/source_list", "a")
+			local out = io.open(acl_path .. "/source_list", "w")
 			out:write(source_list)
 			out:close()
 		end
@@ -225,7 +232,7 @@ function acl_app(l)
 			add_args(run_args, "loglevel", v.loglevel)
 			add_args(run_args, "log_file", log_file)
 
-			local out = io.open(api.TMP_ACL_PATH .. "/acl_node_" .. flag , "a")
+			local out = io.open(api.TMP_ACL_PATH .. "/acl_node_" .. flag , "w")
 			out:write(table.concat(run_args, " "))
 			out:close()
 		end
