@@ -1160,10 +1160,13 @@ stop() {
 	fw_begin || return 1
 	del_firewall_rule || status=1
 	if [ "$(config_n_get @global[0] flush_set 0)" = 1 ]; then
-		uci -q delete ${CONFIG}.@global[0].flush_set || status=1
-		uci -q commit ${CONFIG} || status=1
-		flush_ipset || status=1
-		rm -rf "$TMP_PATH2"/singbox* "$TMP_PATH2/geo_output" || status=1
+		if flush_ipset; then
+			uci -q delete ${CONFIG}.@global[0].flush_set || status=1
+			uci -q commit ${CONFIG} || status=1
+			rm -rf "$TMP_PATH2"/singbox* "$TMP_PATH2/geo_output" || status=1
+		else
+			status=1
+		fi
 	fi
 	flush_include || status=1
 	fw_result || status=1
