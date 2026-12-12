@@ -34,8 +34,9 @@ async function scenario(mode) {
   assert.equal(button.disabled,true);
   // A second click must not start another concurrent upload.
   context.do_upload();
-  for (let i=0; i<100 && button.disabled; i++) await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(button.disabled,false);
+  const deadline = Date.now() + 5000;
+  while (button.disabled && Date.now() < deadline) await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(button.disabled,false,`${mode}: upload did not finish within 5 seconds`);
   if (mode==='success') {assert.equal(location.href,'log');assert.equal(requests.length,2);assert.equal(errors.length,0);}
   else {assert.equal(location.href,'unchanged');assert.equal(errors.length,1);}
 }

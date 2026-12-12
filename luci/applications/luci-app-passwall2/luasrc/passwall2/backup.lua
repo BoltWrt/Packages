@@ -162,7 +162,7 @@ function M.new(d)
 					cursor:unload(config)
 				end
 			end
-			local staged, installed, stopping = {}, {}, false
+			local staged, installed, stopped, resume_client = {}, {}, false, false
 			local ok, err = pcall(function()
 				for _, entry in ipairs(entries) do
 					local target = root .. "/" .. entry.name
@@ -182,8 +182,12 @@ function M.new(d)
 				end
 				-- Release the current router's DNS ownership while its configuration
 				-- still exists. A failed stop never installs uploaded configuration.
-				stopping = true
-				check(not d.stop or d.stop(), "Unable to stop the current client service")
+				if d.stop then
+					local success, previous_intent = d.stop()
+					check(success, "Unable to stop the current client service")
+					resume_client = previous_intent == true
+				end
+				stopped = true
 				for _, entry in ipairs(staged) do
 					local kind = fs.lstat(entry.target,"type")
 					check(not kind or kind == "reg", "Unsafe configuration after service stop")
@@ -211,14 +215,14 @@ function M.new(d)
 					if recovered then fs.unlink(entry.old) end
 				end
 				check(recovered, "Restore failed and rollback needs manual recovery; original .original files were retained and the client remains stopped")
-				if stopping and d.resume then
+				if stopped and d.resume then
 					local resumed, success = pcall(d.resume)
 					check(resumed and success, "Original configuration retained, but the previous client service could not be resumed")
 				end
 				error(err, 0)
 			end
 			for _, entry in ipairs(staged) do fs.unlink(entry.old) end
-			return true
+			return resume_client
 		end)
 	end
 	local object = {}
@@ -256,8 +260,8 @@ function M.new(d)
 				meta.next = index + 1
 				write(dir .. "/meta", d.stringify(meta))
 				if meta.next == count then
-					apply(dir,id)
-					return {status="success",complete=true,upload_id=id}
+					local resume_client = apply(dir,id)
+					return {status="success",complete=true,upload_id=id,resume_client=resume_client}
 				end
 				return {status="success",complete=false,upload_id=id,next_chunk=meta.next}
 			end)
@@ -297,7 +301,7 @@ function M.default()
 		stop=function()
 			local mode = (fs.readfile("/var/lock/passwall2.request") or ""):match("^[^\n]*\n([^\n]*)")
 			resume_client = mode ~= "stop" and (mode == "start" or mode == "restart" or fs.stat("/tmp/etc/passwall2","type") == "dir")
-			return call("/etc/init.d/passwall2 stop >/dev/null 2>&1") == 0
+			return call("/etc/init.d/passwall2 stop >/dev/null 2>&1") == 0, resume_client
 		end,
 		resume=function()
 			return not resume_client or call("/etc/init.d/passwall2 start >/dev/null 2>&1") == 0
