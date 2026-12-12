@@ -186,7 +186,15 @@ acl_node() { return 1; }
 if load_acl; then exit 9; fi
 """
         shell(failed)
-        start = (function(file, "nft_begin") if file == "nftables.sh" else "") + function(file, "start") + """
+        if file == "nftables.sh":
+            start_helpers = function(file, "nft_begin")
+        else:
+            # Legacy start also needs the backend's real error-journal helpers.
+            source = (runtime / file).read_text()
+            helper_start = source.index("\nfw_note() {\n") + 1
+            helper_end = source.index("\nfw_background() {\n", helper_start)
+            start_helpers = source[helper_start:helper_end] + "\n"
+        start = start_helpers + function(file, "start") + """
 TMP_PATH=$1
 ENABLED_DEFAULT_ACL=1
 ENABLED_ACLS=1
