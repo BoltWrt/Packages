@@ -117,6 +117,7 @@ config_n_get() {
         *) printf '%s\n' "$3" ;;
     esac
 }
+first_type() { command -v "$1"; }
 log_i18n() { printf '%s\n' "$*" >> "$TASK_ROOT/messages"; }
 log() { log_i18n "$@"; }
 i18n() { printf '%s' "$1"; }
@@ -132,6 +133,17 @@ lua() {
     printf '%s\n' "$*" >> "$TASK_ROOT/lua.log"
     if [ "$2" = release ]; then return "${DNS_RELEASE_STATUS:-0}"; fi
     case "$1" in
+        */helper_process.lua)
+            [ "${PROCESS_CLEANUP_STATUS:-0}" = 0 ] || return "$PROCESS_CLEANUP_STATUS"
+            # This app-contract fixture owns these real children explicitly.
+            # The helper's process selection is tested separately.
+            if [ -s "$TASK_ROOT/owned.pids" ]; then
+                while read -r pid; do
+                    if ! kill -9 "$pid" 2>/dev/null; then kill -0 "$pid" 2>/dev/null && return 1; fi
+                done < "$TASK_ROOT/owned.pids"
+                rm -f "$TASK_ROOT/owned.pids"
+            fi
+            ;;
         */app_acl.lua)
             mkdir -p "$TMP_ACL_PATH"
             : > "$TMP_ACL_PATH/acl_node_acl_default"
@@ -277,6 +289,7 @@ class NftFailureTests(unittest.TestCase):
         sleeper.symlink_to(shutil.which("sleep"))
         for unused in range(2):
             self.children.append(subprocess.Popen([str(sleeper), "60"]))
+        self.write("owned.pids", "".join(str(child.pid) + "\n" for child in self.children))
         result = self.run_shell("stop", app=True, NFT_BUSY_SET="psw2_local")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         for child in self.children:
@@ -302,6 +315,26 @@ class NftFailureTests(unittest.TestCase):
         result = self.run_shell("stop", app=True, DNS_RELEASE_STATUS="7")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(self.runtime.exists(), "successful backend cleanup needs no firewall retry marker")
+
+    def test_process_cleanup_failure_retains_runtime_and_blocks_a_new_generation_until_retry(self):
+        for backend in ("nftables", ""):
+            with self.subTest(backend=backend):
+                (self.runtime / "acl").mkdir(parents=True, exist_ok=True)
+                self.write("runtime/pw2fixture/var", 'USE_TABLES="' + backend + '"\nSTALE_VALUE="old"\n')
+                self.write("runtime/pw2fixture/acl/old.json", '{"owned":"old generation"}\n')
+                result = self.run_shell("stop", app=True, PROCESS_CLEANUP_STATUS="7")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue((self.runtime / "acl/old.json").exists())
+                self.assertIn('PROCESS_CLEANUP_PENDING="1"', (self.runtime / "var").read_text())
+                if backend:
+                    self.assertIn('USE_TABLES="nftables"', (self.runtime / "var").read_text())
+                self.assertIn('STALE_VALUE="old"', (self.runtime / "var").read_text())
+                blocked = self.run_shell("start", app=True, PROCESS_CLEANUP_STATUS="7")
+                self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+                self.assertFalse((self.root / "generations").exists())
+                retry = self.run_shell("stop", app=True)
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                self.assertFalse(self.runtime.exists())
 
     def test_orphan_kernel_state_without_cache_fails_cleans_and_can_explicitly_retry(self):
         self.state["sets"]["psw2_local"] = "ipv6_addr"

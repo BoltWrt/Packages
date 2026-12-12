@@ -962,7 +962,7 @@ start() {
 }
 
 stop() {
-	local dns_status=0 firewall_status=0 backend
+	local dns_status=0 firewall_status=0 process_status=0 backend
 	clean_log
 	eval_cache_var
 	backend="$USE_TABLES"
@@ -979,9 +979,9 @@ stop() {
 			kill -9 "$pid" >/dev/null 2>&1
 		fi
 	done
-	busybox pgrep -af "${CONFIG}/monitor\.sh" | xargs -r kill -9 >/dev/null 2>&1
-	busybox pgrep -f "sleep.*(6s|9s|58s)" | xargs -r kill -9 >/dev/null 2>&1
-	busybox pgrep -af "${CONFIG}/" | awk '! /app\.sh|subscribe\.lua|rule_update\.lua|tasks\.sh|server_app\.lua|ujail/{print $1}' | xargs -r kill -9 >/dev/null 2>&1
+	lua "$APP_PATH/helper_process.lua" "$TMP_PATH" "$APP_PATH" \
+		"$SINGBOX_BIN" "$XRAY_BIN" "$(first_type sslocal)" "$(first_type ssr-local)" \
+		"$(first_type haproxy)" "$(first_type dnsmasq)" "$(first_type chinadns-ng)" || process_status=1
 	unset V2RAY_LOCATION_ASSET
 	unset XRAY_LOCATION_ASSET
 	unset SS_SYSTEM_DNS_RESOLVER_FORCE_BUILTIN
@@ -993,15 +993,16 @@ stop() {
 		[ -n "${bak_bridge_nf_ipt}" ] && sysctl -w net.bridge.bridge-nf-call-iptables=${bak_bridge_nf_ipt} >/dev/null 2>&1
 		[ -n "${bak_bridge_nf_ip6t}" ] && sysctl -w net.bridge.bridge-nf-call-ip6tables=${bak_bridge_nf_ip6t} >/dev/null 2>&1
 	}
-	rm -rf $TMP_PATH
-	if [ "$firewall_status" != 0 ]; then
-		# Keep only the backend identity. The next explicit request must retry
-		# residual cleanup before it is allowed to launch a new generation.
+	[ "$process_status" = 0 ] && rm -rf $TMP_PATH
+	if [ "$firewall_status" != 0 ] || [ "$process_status" != 0 ]; then
+		# Keep runtime state after process failure, or just the backend after
+		# firewall failure. A new generation must first retry residual cleanup.
 		set_cache_var "USE_TABLES" "$backend"
+		[ "$process_status" = 0 ] || set_cache_var "PROCESS_CLEANUP_PENDING" 1
 	else
 		[ "$dns_status" = 0 ] && log_i18n 0 "Clearing and closing related programs and cache complete."
 	fi
-	[ "$firewall_status" = 0 ] && [ "$dns_status" = 0 ]
+	[ "$firewall_status" = 0 ] && [ "$dns_status" = 0 ] && [ "$process_status" = 0 ]
 	exit "$?"
 }
 
