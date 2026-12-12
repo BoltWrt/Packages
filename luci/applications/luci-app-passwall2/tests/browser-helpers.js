@@ -73,3 +73,4 @@ for (const name of ['cbi.js', 'func.js', 'node_list_sort.js']) {
   new vm.Script('(function() {\n' + fs.readFileSync(file, 'utf8') + '\n})');
 }
 console.log('PASS browser helpers: checkbox hydration, absent fields, POST/token encoding, rejected responses, resource syntax');
+require('./dropdown-labels.js')(root);
