@@ -215,4 +215,5 @@ if start; then exit 9; fi
     print("PASS process boundaries: normal comments, exact curl argv, verified TLS flags and user agent")
 
 subprocess.run([sys.executable, str(root / "tests/test_nft_failure.py")], check=True)
+subprocess.run([lua, str(root / "tests/rule-update.lua"), str(runtime / "rule_update.lua")], check=True)
 print("PASS runtime boundary regression suite")
