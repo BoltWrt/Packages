@@ -1098,9 +1098,10 @@ function parseURL(url_str)
 	end
 
 	-- 2. Get Authority (user:pass@host:port) and Path
-	local authority, path = rest:match("^([^/]+)(.*)$")
+	local authority, path = rest:match("^([^/?#]+)(.*)$")
 	if path and path ~= "" then
 		res.pathname = path:match("^([^?#]*)")
+		res.search = path:match("^[^?#]*(%?[^#]*)")
 	end
 
 	-- 3. Process Auth info (user:pass@)

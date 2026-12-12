@@ -207,6 +207,7 @@ function gen_outbound(flag, node, tag, proxy_table)
 						server_port = 443
 					end
 					server_path = _a.pathname
+					if _a.search then server_path = (server_path or "") .. _a.search end
 				end
 			else
 				server_address = node.domain_resolver_dns
@@ -2103,6 +2104,7 @@ function gen_config(var)
 					remote_server.server_port = 443
 				end
 				remote_server.path = _a.pathname
+				if _a.search then remote_server.path = (remote_server.path or "") .. _a.search end
 			end
 		end
 

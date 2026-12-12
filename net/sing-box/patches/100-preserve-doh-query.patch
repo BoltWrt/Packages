@@ -1,0 +1,112 @@
+Preserve DoH and HTTP/3 DNS query parameters independently from URL paths.
+
+--- a/dns/transport/https.go
++++ b/dns/transport/https.go
+@@ -24,7 +24,6 @@
+ 	"github.com/sagernet/sing/common/logger"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+-	sHTTP "github.com/sagernet/sing/protocol/http"
+ 
+ 	mDNS "github.com/miekg/dns"
+ 	"golang.org/x/net/http2"
+@@ -93,7 +92,7 @@
+ 	if path == "" {
+ 		path = "/dns-query"
+ 	}
+-	err = sHTTP.URLSetPath(&destinationURL, path)
++	err = dns.SetServerURLPath(&destinationURL, path)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+--- a/dns/transport/quic/http3.go
++++ b/dns/transport/quic/http3.go
+@@ -24,7 +24,6 @@
+ 	"github.com/sagernet/sing/common/logger"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+-	sHTTP "github.com/sagernet/sing/protocol/http"
+ 
+ 	mDNS "github.com/miekg/dns"
+ )
+@@ -87,7 +86,7 @@
+ 	if path == "" {
+ 		path = "/dns-query"
+ 	}
+-	err = sHTTP.URLSetPath(&destinationURL, path)
++	err = dns.SetServerURLPath(&destinationURL, path)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+--- /dev/null
++++ b/dns/transport_url.go
+@@ -0,0 +1,20 @@
++package dns
++
++import (
++	"net/url"
++	"strings"
++
++	sHTTP "github.com/sagernet/sing/protocol/http"
++)
++
++// SetServerURLPath preserves a DNS URL query separately from its escaped path.
++// Passing the query to net/url's setPath would escape its question mark.
++func SetServerURLPath(destination *url.URL, path string) error {
++	path, rawQuery, hasQuery := strings.Cut(path, "?")
++	if err := sHTTP.URLSetPath(destination, path); err != nil {
++		return err
++	}
++	destination.RawQuery = rawQuery
++	destination.ForceQuery = hasQuery && rawQuery == ""
++	return nil
++}
+--- /dev/null
++++ b/dns/transport_url_test.go
+@@ -0,0 +1,46 @@
++package dns
++
++import (
++	"net/url"
++	"testing"
++)
++
++func TestSetServerURLPath(t *testing.T) {
++	for _, test := range []struct {
++		name, input, requestURI, path, rawPath, query string
++		forceQuery                                    bool
++	}{
++		{"plain", "/dns-query", "/dns-query", "/dns-query", "", "", false},
++		{"query", "/dns-query?region=office&group=guest", "/dns-query?region=office&group=guest", "/dns-query", "", "region=office&group=guest", false},
++		{"escaped-query", "/dns-query?group=guest%2Fbranch&q=one%20two", "/dns-query?group=guest%2Fbranch&q=one%20two", "/dns-query", "", "group=guest%2Fbranch&q=one%20two", false},
++		{"escaped-path", "/dns%2Fquery?group=guest", "/dns%2Fquery?group=guest", "/dns/query", "/dns%2Fquery", "group=guest", false},
++		{"literal-question-in-path", "/dns-query%3Fregion=office", "/dns-query%3Fregion=office", "/dns-query?region=office", "", "", false},
++		{"empty-query", "/dns-query?", "/dns-query?", "/dns-query", "", "", true},
++		{"question-in-query", "/dns-query?value=office?guest", "/dns-query?value=office?guest", "/dns-query", "", "value=office?guest", false},
++		{"duplicate-and-plus", "/dns-query?group=guest&group=branch&tag=office+guest", "/dns-query?group=guest&group=branch&tag=office+guest", "/dns-query", "", "group=guest&group=branch&tag=office+guest", false},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			destination := &url.URL{Scheme: "https", Host: "resolver.example"}
++			if err := SetServerURLPath(destination, test.input); err != nil {
++				t.Fatal(err)
++			}
++			if destination.RequestURI() != test.requestURI || destination.Path != test.path || destination.RawPath != test.rawPath || destination.RawQuery != test.query || destination.ForceQuery != test.forceQuery {
++				t.Fatalf("request URL changed: uri=%q path=%q rawPath=%q query=%q force=%v", destination.RequestURI(), destination.Path, destination.RawPath, destination.RawQuery, destination.ForceQuery)
++			}
++			if destination.Scheme != "https" || destination.Host != "resolver.example" {
++				t.Fatal("DNS origin changed")
++			}
++		})
++	}
++	destination := &url.URL{Scheme: "https", Host: "resolver.example"}
++	if err := SetServerURLPath(destination, "/dns-query?group=guest"); err != nil {
++		t.Fatal(err)
++	}
++	if err := SetServerURLPath(destination, "/dns-query"); err != nil || destination.RawQuery != "" || destination.ForceQuery {
++		t.Fatal("plain path retained an old query")
++	}
++	previous := *destination
++	if err := SetServerURLPath(destination, "/dns%zz-query?group=guest"); err == nil || *destination != previous {
++		t.Fatal("invalid path escape accepted or changed the URL")
++	}
++}
