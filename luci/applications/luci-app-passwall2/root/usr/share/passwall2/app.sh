@@ -850,7 +850,7 @@ acl_node() {
 			log_i18n 2 "[%s] process %s error, skip this transparent proxy!" "${node}" "${config_file}"
 			cat ${_error_log_file} >> ${LOG_FILE}
 			unset _error_log_file
-			continue
+			return "$status"
 		fi
 		local run_new_dnsmasq=1
 		local DNSMASQ_TUN_DNS="127.0.0.1#${dns_listen_port}"

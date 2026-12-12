@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -32,6 +33,7 @@ root = pathlib.Path(os.environ['TASK_ROOT'])
 lock = (root / 'nft.lock').open('a')
 fcntl.flock(lock, fcntl.LOCK_EX)
 state = json.loads((root / 'nft.json').read_text())
+rules = state.setdefault('rules', {})
 args = shlex.split(' '.join(sys.argv[1:]))
 if args[:1] == ['-a']: args = args[1:]
 batch = sys.stdin.read() if args[:1] == ['-f'] else ''
@@ -63,11 +65,21 @@ else:
         print('}')
     elif args[:2] == ['list', 'chain']:
         if args[-1] not in state['chains']: sys.exit(1)
-        print('chain ' + args[-1] + ' {\n counter jump PSW2_DNS # handle 300\n}')
+        print('chain ' + args[-1] + ' {')
+        for rule in rules.get(args[-1], []): print(' ' + rule['text'] + ' # handle ' + str(rule['handle']))
+        print('}')
     elif args[:2] == ['add', 'set']:
         state['sets'][args[4]] = args[args.index('type') + 1].rstrip(';')
     elif args[:2] == ['add', 'chain']:
         state['chains'].setdefault(args[4], max(state['chains'].values(), default=0) + 1)
+    elif args[:2] in (['add', 'rule'], ['insert', 'rule']):
+        handle = state.get('next_rule', 300)
+        state['next_rule'] = handle + 1
+        rules.setdefault(args[4], []).append({'handle': handle, 'text': ' '.join(args[5:])})
+    elif args[:2] == ['flush', 'chain']:
+        rules.pop(args[4], None)
+    elif args[:2] == ['delete', 'rule']:
+        rules[args[4]] = [rule for rule in rules.get(args[4], []) if rule['handle'] != int(args[-1])]
     elif args[:2] == ['delete', 'set']:
         if args[-1] not in state['sets']: failure = True
         state['sets'].pop(args[-1], None)
@@ -75,7 +87,11 @@ else:
         if args[-1] not in state['sets']: failure = True
     elif args[:2] == ['delete', 'chain']:
         if args[-2:-1] != ['handle'] or not args[-1].isdigit(): failure = True
-        else: state['chains'] = {k:v for k,v in state['chains'].items() if v != int(args[-1])}
+        else:
+            for name in list(state['chains']):
+                if state['chains'][name] == int(args[-1]):
+                    del state['chains'][name]
+                    rules.pop(name, None)
 with (root / 'nft.log').open('a') as log:
     log.write(json.dumps({'command': command, 'batch': batch, 'query': query, 'failed': failure}) + '\n')
 (root / 'nft.json').write_text(json.dumps(state))
@@ -167,6 +183,84 @@ busybox() {
 '''
 
 
+# External ip models only the policy routes used by the shipped nft backend.
+IP = r'''#!/usr/bin/python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ['TASK_ROOT'])
+args = sys.argv[1:]
+family = '6' if args[:1] == ['-6'] else '4'
+if family == '6': args = args[1:]
+kind, action, *value = args
+key = [family, kind] + (value[:2] if kind == 'rule' else value)
+state = json.loads((root / 'ip.json').read_text())
+if action == 'add' and key not in state: state.append(key)
+elif action == 'del' and key in state: state.remove(key)
+with (root / 'ip.log').open('a') as log: log.write(json.dumps(args) + '\n')
+(root / 'ip.json').write_text(json.dumps(state))
+'''
+
+
+CORE_PROVIDERS = r'''
+LOG_FILE="$TASK_ROOT/core.log"
+TMP_PROCESS_LIST_PATH="$TMP_PATH/process_list"
+SINGBOX_BIN="$TASK_ROOT/bin/core-validator"
+UTIL_SINGBOX="$APP_PATH/util_sing-box.lua"
+QUEUE_RUN=1
+ENABLED_DEFAULT_ACL=0
+ENABLED_ACLS=1
+DIRECT_DNS_PROTO=udp
+DIRECT_DNS_SERVER=127.0.0.1
+DIRECT_DNS_PORT=53
+config_n_get() {
+    case "$2" in
+        type) echo Sing-Box ;;
+        protocol) echo socks ;;
+        *) router_config_n_get "$@" ;;
+    esac
+}
+jsonfilter() {
+    case "$*" in
+        *node_order*) echo peer ;;
+        *'acl[*].flag'*) echo acl_explicit ;;
+    esac
+}
+json_init() { :; }
+json_add_string() { :; }
+json_dump() { printf '{}'; }
+get_new_port() { echo 15353; }
+fixture_child() {
+    (exec "$FIXTURE_SLEEP_BIN" 60) </dev/null >/dev/null 2>&1 &
+    printf '%s\n' "$!" >> "$TASK_ROOT/owned.pids"
+    printf '%s %s\n' "$1" "$!" >> "$TASK_ROOT/launched"
+}
+ln_run() { : > "$TASK_ROOT/core.queued"; }
+run_process_queue() {
+    if [ -f "$TASK_ROOT/core.queued" ]; then
+        fixture_child core
+        rm -f "$TASK_ROOT/core.queued"
+    fi
+}
+run_copy_dnsmasq() {
+    fixture_child dns
+    set_cache_var ACL_acl_explicit_dns_port 15353
+}
+lua() {
+    case "$1 $2" in
+        *helper_dnsmasq.lua\ begin) : > "$TASK_ROOT/dns.transaction" ;;
+        *helper_dnsmasq.lua\ release) rm -f "$TASK_ROOT/dns.transaction" ;;
+        *app_acl.lua\ )
+            mkdir -p "$TMP_ACL_PATH/acl_explicit"
+            printf 'node=peer flag=acl_explicit redir_port=2001 dns_listen_port=15354 remote_dns_protocol=tcp remote_dns_tcp_server=127.0.0.1 remote_dns_tcp_port=53 config_file=%s/acl_explicit.json\n' "$TMP_ACL_PATH" > "$TMP_ACL_PATH/acl_node_peer"
+            printf 'client_proxy=1\nuse=acl_explicit\nnode=peer\nnode_remarks=peer\nremarks=explicit\nredir_port=2001\ntcp_redir_ports=20480\nudp_no_redir_ports=1:65535\n' > "$TMP_ACL_PATH/acl_explicit/var"
+            printf 'ip:192.0.2.36\n' > "$TMP_ACL_PATH/acl_explicit/source_list"
+            printf '{}'; return ;;
+        *util_sing-box.lua\ gen_config) printf '{}'; return ;;
+    esac
+    router_lua "$@"
+}
+'''
+
+
 class NftFailureTests(unittest.TestCase):
     def setUp(self):
         self.busybox = shutil.which("busybox")
@@ -208,6 +302,78 @@ class NftFailureTests(unittest.TestCase):
         driver = self.root / ("app/app.sh" if app else "backend.sh")
         return subprocess.run([self.busybox, "ash", str(driver), action], env=dict(self.env, **environment),
                               capture_output=True, text=True, timeout=20)
+
+    def enable_core_checks(self):
+        # Keep actual core-check/ACL/backend/app control flow. Router JSON/Lua
+        # providers and the external core are fixtures, not schema/core tests.
+        prefix = self.prefix.replace("lua() {", "router_lua() {").replace("config_n_get() {", "router_config_n_get() {")
+        prefix += "FIXTURE_SLEEP_BIN=" + shlex.quote(shutil.which("sleep")) + "\n"
+        prefix += CORE_PROVIDERS + function("utils.sh", "eval_set_val") + function("utils.sh", "has_1_65535")
+        prefix += function("app.sh", "run_singbox") + function("app.sh", "acl_node")
+        self.write("app/app.sh", '#!' + self.busybox + ' ash\n' + prefix + function("app.sh", "start") + function("app.sh", "stop") + '\n"$1"\n', True)
+        self.write("acl.sh", prefix + '\nlua "$APP_PATH/app_acl.lua" >/dev/null\nacl_node\n')
+        self.write("app/lease2hosts.sh", '#!/bin/sh\nexit 0\n', True)
+        self.write("bin/core-validator", '#!/bin/sh\ncase "$1" in\nversion) echo "Tags: fixture";;\ncheck) echo "core check status ${CORE_CHECK_STATUS:-0}"; exit "${CORE_CHECK_STATUS:-0}";;\n*) exit 99;;\nesac\n', True)
+        self.write("bin/ip", IP, True)
+        self.write("ip.json", "[]")
+        # Also clean the intentional failing-before run; own processes only.
+        self.addCleanup(self.run_shell, "stop", app=True)
+
+    def test_acl_core_check_returns_the_original_failure_status(self):
+        self.enable_core_checks()
+        result = subprocess.run([self.busybox, "ash", str(self.root / "acl.sh")],
+                                env=dict(self.env, CORE_CHECK_STATUS="37"), capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
+        self.assertIn("core check status 37", (self.root / "core.log").read_text())
+        self.assertFalse((self.root / "launched").exists())
+        self.assertFalse((self.root / "core.queued").exists())
+
+    def test_acl_core_check_failure_cleans_start_and_allows_explicit_retry(self):
+        self.enable_core_checks()
+        failed = self.run_shell("start", app=True, CORE_CHECK_STATUS="37")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr +
+                            "\nfirewall=" + (self.root / "nft.json").read_text() +
+                            "\nroutes=" + (self.root / "ip.json").read_text())
+        self.assertIn("core check status 37", (self.root / "core.log").read_text())
+        self.assertFalse((self.root / "launched").exists(), "failed core check launched a core or DNS child")
+        self.assertFalse((self.root / "core.queued").exists())
+        self.assertFalse((self.root / "dns.transaction").exists())
+        self.assertFalse(self.runtime.exists())
+        state = json.loads((self.root / "nft.json").read_text())
+        self.assertFalse([name for name in state["chains"] if name.startswith("PSW2_")])
+        self.assertFalse(any(state["rules"].values()), state)
+        self.assertEqual(state["sets"], {})
+        self.assertEqual(json.loads((self.root / "ip.json").read_text()), [])
+        ip_commands = [json.loads(line) for line in (self.root / "ip.log").read_text().splitlines()]
+        self.assertTrue(any(command[:2] == ["rule", "add"] for command in ip_commands))
+        self.assertNotIn("Running complete!", (self.root / "messages").read_text())
+
+        retry = self.run_shell("start", app=True, CORE_CHECK_STATUS="0")
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        children = [line.split() for line in (self.root / "launched").read_text().splitlines()]
+        self.assertEqual({kind for kind, pid in children}, {"core", "dns"})
+        def alive(pid):
+            try:
+                return Path("/proc", pid, "stat").read_text().split(")", 1)[1].split()[0] != "Z"
+            except FileNotFoundError:
+                return False
+        self.assertTrue(all(alive(pid) for kind, pid in children), children)
+        commands = [json.loads(line) for line in (self.root / "nft.log").read_text().splitlines()]
+        self.assertTrue(any("192.0.2.36" in item["command"] and "redirect to :2001" in item["command"] for item in commands))
+        self.assertTrue(json.loads((self.root / "ip.json").read_text()))
+        self.assertTrue((self.root / "dns.transaction").exists())
+        self.assertIn("Running complete!", (self.root / "messages").read_text())
+        stopped = self.run_shell("stop", app=True)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        deadline = time.monotonic() + 5
+        while any(alive(pid) for kind, pid in children) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse([pid for kind, pid in children if alive(pid)])
+        self.assertFalse((self.root / "owned.pids").exists())
+        self.assertFalse((self.root / "dns.transaction").exists())
+        self.assertEqual(json.loads((self.root / "ip.json").read_text()), [])
+        self.assertFalse(any(json.loads((self.root / "nft.json").read_text())["rules"].values()))
+        self.assertFalse(self.runtime.exists())
 
     def assert_failed_start(self, pattern, **environment):
         result = self.run_shell("start", NFT_FAIL_PATTERN=pattern, **environment)
