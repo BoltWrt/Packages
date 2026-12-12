@@ -788,7 +788,9 @@ function restore_backup()
 		uci:revert("passwall2_server")
 		api.log(0, string.format(" * PassWall2 %s", i18n.translate("Configuration restored successfully…")))
 		api.log(0, string.format(" * PassWall2 %s", i18n.translate("Service restarting…")))
-		luci.sys.call('/etc/init.d/passwall2 restart > /dev/null 2>&1 &')
+		if result.resume_client == true then
+			luci.sys.call('/etc/init.d/passwall2 restart > /dev/null 2>&1 &')
+		end
 		luci.sys.call('/etc/init.d/passwall2_server restart > /dev/null 2>&1 &')
 	end
 	http_write_json(result)

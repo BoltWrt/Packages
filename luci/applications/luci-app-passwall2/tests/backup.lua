@@ -70,10 +70,10 @@ end
 local function unchanged(root)
  for _,name in ipairs({'etc/config/passwall2','etc/config/passwall2_server','usr/share/passwall2/domains_excluded'}) do assert(read(root..'/'..name)=='original:'..name,name..' changed after failure') end
 end
-local function upload(api,data,owner)
+local function upload(api,data,owner,foreign_resume)
  local id,result
  for i=0,math.ceil(#data/M.CHUNK)-1 do
-  result=api.receive({chunk_index=i,total_chunks=math.ceil(#data/M.CHUNK),total_size=#data,chunk=encode(data:sub(i*M.CHUNK+1,(i+1)*M.CHUNK)),upload_id=id},owner or 'owner')
+  result=api.receive({chunk_index=i,total_chunks=math.ceil(#data/M.CHUNK),total_size=#data,chunk=encode(data:sub(i*M.CHUNK+1,(i+1)*M.CHUNK)),upload_id=id,resume_client=foreign_resume},owner or 'owner')
   id=result.upload_id
  end
  return result
@@ -97,7 +97,7 @@ end
 do
  local api,root=setup();local data=assert(read(fixtures..'/multipart.gz'))
  local request={chunk_index=0,total_chunks=math.ceil(#data/M.CHUNK),total_size=#data,chunk=encode(data:sub(1,M.CHUNK))}
- local result=api.receive(request,'owner');assert(not result.complete)
+ local result=api.receive(request,'owner');assert(not result.complete and result.resume_client==nil)
  request.upload_id=result.upload_id
  assert(not pcall(api.receive,request,'other'),'cross-session accepted')
  assert(not pcall(api.receive,request,'owner'),'duplicate chunk accepted')
@@ -140,16 +140,17 @@ do
  assert(read(targetRoot..'/etc/config/passwall2')==read(root..'/etc/config/passwall2'))
  busy=true;assert(not pcall(upload,target,bytes),'busy transaction accepted');busy=false
 end
-do
+for _,active in ipairs({false,true}) do
  local api,root,deps=setup();local stops,resumes=0,0
  deps.stop=function()
   stops=stops+1;unchanged(root)
   assert(output('find '..q(root)..' -name "*.restore-*"')~='','stop happened before staging')
   assert(output('find '..q(root)..' -name "*.original-*"')=='','original snapshot predates stop')
-  return true
+  return true,active
  end
  deps.resume=function()resumes=resumes+1;return true end
- assert(upload(api,assert(read(fixtures..'/ownership.gz'))).complete)
+ local result=upload(api,assert(read(fixtures..'/ownership.gz')),'owner',not active)
+ assert(result.complete and result.resume_client==active,'transaction lost locally captured resume intent')
  assert(stops==1 and resumes==0)
  local config=assert(read(root..'/etc/config/passwall2'))
  assert(not config:find('dnsmasq_',1,true) and config:find('enabled',1,true),'foreign ownership survived')
@@ -171,7 +172,7 @@ for _,failure in ipairs({'stage','stop','replace','rollback'}) do
  failCopy,failRename,failRollback=nil,nil,false
  assert(not ok)
  if failure=='stage' then assert(stops==0 and resumes==0);unchanged(root)
- elseif failure=='stop' then assert(stops==1 and resumes==1);unchanged(root)
+ elseif failure=='stop' then assert(stops==1 and resumes==0,'failed stop must not start the client');unchanged(root)
  elseif failure=='replace' then
   assert(stops==1 and resumes==1 and read(root..'/etc/config/passwall2')==cleaned,'rollback used pre-stop DNS state')
  else assert(stops==1 and resumes==0);assert(output('find '..q(root)..' -name "*.original-*"')~='','rollback originals lost') end
