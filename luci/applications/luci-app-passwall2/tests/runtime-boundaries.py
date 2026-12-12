@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run real Lua generators/parsers plus shell consumers in an isolated temp dir.
 
-Requires Lua 5.1 and Bash; installs nothing and never starts router services.
+Requires Lua 5.1 and BusyBox ash; captures nft/curl commands without router services.
 """
 import os
 from pathlib import Path
@@ -14,6 +14,8 @@ import tempfile
 root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 lua = shutil.which("lua5.1") or shutil.which("lua")
 assert lua, "Lua 5.1 is required"
+busybox = shutil.which("busybox")
+assert busybox, "BusyBox ash is required"
 runtime = root / "root/usr/share/passwall2"
 
 
@@ -25,7 +27,7 @@ def function(file, name):
 
 
 def shell(script, *args):
-    result = subprocess.run(["bash", "-c", script, "fixture", *map(str, args)], capture_output=True)
+    result = subprocess.run([busybox, "ash", "-c", script, "fixture", *map(str, args)], capture_output=True)
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     assert not result.stderr, result.stderr
     return result.stdout
@@ -75,6 +77,53 @@ load_acl
     rules = shell(script, output / "source-set").decode()
     assert "ip saddr @devices" in rules and "ip daddr @devices" not in rules, rules
     assert "PSW2_MANGLE_V6" not in rules, "IPv4 source set leaked into IPv6 rules"
+    # DNS redirect and ICMPv6 need an active node, a populated runtime cache and
+    # IPv6 enabled. The earlier bypass-only case cannot reach those branches.
+    # Consume the compiler's actual var file and the shipped cache reader, then
+    # execute the complete shipped loader in the target shell implementation.
+    family_helpers = helpers.replace("get_cache_var() { :; }\n", "")
+    family_script = (family_helpers + function("utils.sh", "get_cache_var") +
+                     function("nftables.sh", "factor") + function("nftables.sh", "REDIRECT") +
+                     function("nftables.sh", "add_shunt_t_rule") + function("nftables.sh", "load_acl") + """
+TMP_ACL_PATH=$1
+TMP_PATH=$2
+NFTABLE_NAME='inet passwall2'
+PROXY_IPV6=1
+accept_icmp=1
+accept_icmpv6=1
+FAKE_IP=198.18.0.0/16
+FAKE_IP_6=2001:2::/48
+FWMARK=0x50535732
+nft_prerouting_chain=PSW2_NAT
+load_acl
+""")
+    cache = output / "family-cache"
+    cache.mkdir()
+    (cache / "var").write_text('ACL_acl_default_dns_port="12053"\nnode_fixture_node_gen_shunt_list="1"\n')
+    for label, source, ipv4 in (
+        ("source-set", "ipset:devices", True),
+        ("source-ip", "ip:192.0.2.8", True),
+        ("source-range", "iprange:192.0.2.8-192.0.2.12", True),
+        ("source-mac", "mac:02:00:00:00:00:08", False),
+        ("source-any", "any", False),
+    ):
+        case = output / ("family-" + label)
+        shutil.copytree(output / "remark", case)
+        (case / "fixture/source_list").write_text(source + "\n")
+        captured = shell(family_script, case, cache).decode().splitlines()
+        assert any('PSW2_DNS' in rule and 'redirect to :12053' in rule for rule in captured), "runtime DNS-port cache was not consumed"
+        assert any('ip protocol icmp ' in rule for rule in captured), "active-node ICMP branch was not exercised"
+        ipv6 = [rule for rule in captured if 'PSW2_MANGLE_V6' in rule or 'icmpv6' in rule or 'ip6 daddr' in rule]
+        if ipv4:
+            assert not ipv6, (label, "IPv4 source leaked into IPv6 DNS/ICMP rules", ipv6)
+        else:
+            assert any('PSW2_MANGLE_V6' in rule and 'udp dport 53' in rule for rule in ipv6), "IPv6 UDP DNS positive control was lost"
+            assert any('PSW2_MANGLE_V6' in rule and 'tcp dport 53' in rule for rule in ipv6), "IPv6 TCP DNS positive control was lost"
+            assert any('icmpv6' in rule for rule in ipv6), "IPv6 ICMP positive control was lost"
+        if label == "source-set":
+            assert any('ip saddr @devices' in rule for rule in captured)
+            assert all('ip daddr @devices' not in rule for rule in captured)
+        print("PASS BusyBox ash complete ACL loader: " + label + ", cached DNS port, active node, ICMP/ICMPv6 family scope")
     for file in ("nftables.sh", "iptables.sh"):
         failed = helpers + function(file, "load_acl") + """
 acl_node() { return 1; }
