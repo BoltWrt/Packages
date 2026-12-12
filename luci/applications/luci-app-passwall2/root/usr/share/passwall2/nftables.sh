@@ -20,6 +20,31 @@ FWI=$(uci -q get firewall.passwall2.path 2>/dev/null)
 FAKE_IP="198.18.0.0/16"
 FAKE_IP_6="2001:2::/48"
 
+# A failed mutation must survive later commands, pipelines and background jobs.
+# Queries may legitimately find no table/chain/set and keep their normal status.
+nft() {
+	local status
+	command nft "$@"
+	status=$?
+	if [ "$status" != 0 ] && [ -n "$NFT_ERROR_FILE" ]; then
+		case "$1 $2" in
+			list\ *|-a\ list) ;;
+			*) printf '%s\n' "$status" >> "$NFT_ERROR_FILE" ;;
+		esac
+	fi
+	return "$status"
+}
+
+nft_begin() {
+	mkdir -p "$TMP_PATH" || return 1
+	NFT_ERROR_FILE="$TMP_PATH/.nft-error.$$"
+	: > "$NFT_ERROR_FILE"
+}
+
+nft_result() {
+	[ -z "$NFT_ERROR_FILE" ] || { [ -f "$NFT_ERROR_FILE" ] && [ ! -s "$NFT_ERROR_FILE" ]; }
+}
+
 factor() {
 	local ports="$1"
 	if [ -z "$1" ] || [ -z "$2" ] || [ "$ports" = "1:65535" ]; then
@@ -120,10 +145,24 @@ REDIRECT() {
 }
 
 destroy_nftset() {
+	local status=0 tables table_state
 	for i in "$@"; do
-		nft flush set $NFTABLE_NAME $i 2>/dev/null
-		nft delete set $NFTABLE_NAME $i 2>/dev/null
+		if nft list set $NFTABLE_NAME $i >/dev/null 2>&1; then
+			nft flush set $NFTABLE_NAME $i 2>/dev/null || status=1
+			nft delete set $NFTABLE_NAME $i 2>/dev/null || status=1
+		else
+			# Only a successful table snapshot can establish that a failed set
+			# query means absence. An unreadable existing set must remain retryable.
+			tables=$(nft list tables 2>/dev/null) || { status=1; continue; }
+			if printf '%s\n' "$tables" | grep -Fxq "table $NFTABLE_NAME"; then
+				table_state=$(nft list table $NFTABLE_NAME 2>/dev/null) || { status=1; continue; }
+				if printf '%s\n' "$table_state" | awk -v name="$i" '$1 == "set" && $2 == name { found=1 } END { exit !found }'; then
+					status=1
+				fi
+			fi
+		fi
 	done
+	return "$status"
 }
 
 gen_nft_tables() {
@@ -611,9 +650,12 @@ filter_server_port() {
 	for _ipt in 4 6; do
 		[ "$_ipt" == "4" ] && _ip_type=ip
 		[ "$_ipt" == "6" ] && _ip_type=ip6
-		nft "list chain $NFTABLE_NAME $nft_output_chain" 2>/dev/null | grep -q "${address}:${port}"
+		# Missing addresses of one family are normal, not failed nft mutations.
+		local _address=$(get_host_ip "ipv${_ipt}" "$address")
+		[ -n "$_address" ] || continue
+		nft "list chain $NFTABLE_NAME $nft_output_chain" 2>/dev/null | grep -q "${_address}:${port}"
 		if [ $? -ne 0 ]; then
-			nft "insert rule $NFTABLE_NAME $nft_output_chain meta l4proto $stream $_ip_type daddr $address $stream dport $port return comment \"${address}:${port}\"" 2>/dev/null
+			nft "insert rule $NFTABLE_NAME $nft_output_chain meta l4proto $stream $_ip_type daddr $_address $stream dport $port return comment \"${_address}:${port}\"" 2>/dev/null
 		fi
 	done
 }
@@ -692,6 +734,7 @@ update_wan_sets() {
 }
 
 add_firewall_rule() {
+	local filter_pids filter_pid acl_status=0
 	log_i18n 0 "Starting to load %s firewall rules..." "nftables"
 	gen_nft_tables
 	add_script_mwan3
@@ -753,10 +796,16 @@ add_firewall_rule() {
 
 	# Filter all node IPs
 	filter_vpsip > /dev/null 2>&1 &
+	filter_pids="$!"
 	filter_haproxy > /dev/null 2>&1 &
+	filter_pids="$filter_pids $!"
 	# Prevent some conditions
 	filter_vps_addr $(config_n_get $NODE address) > /dev/null 2>&1 &
+	filter_pids="$filter_pids $!"
 	filter_vps_addr $(config_n_get $NODE download_address) > /dev/null 2>&1 &
+	filter_pids="$filter_pids $!"
+	for filter_pid in $filter_pids; do wait "$filter_pid"; done
+	nft_result || return 1
 
 	accept_icmp=$(config_n_get @global_forwarding[0] accept_icmp 0)
 	accept_icmpv6=$(config_n_get @global_forwarding[0] accept_icmpv6 0)
@@ -886,30 +935,51 @@ add_firewall_rule() {
 		ip -6 route add local ::/0 dev lo table 999
 	}
 
-	load_acl || return 1
+	load_acl || acl_status=1
 
 	filter_direct_node_list > /dev/null 2>&1 &
+	filter_pid=$!
+	wait "$filter_pid"
+	[ "$acl_status" = 0 ] && nft_result || return 1
 
 	nft "insert rule $NFTABLE_NAME mangle_output meta skgid $DIRECT_GID counter return comment \"PSW2_DIRECT\""
 	nft "insert rule $NFTABLE_NAME nat_output meta skgid $DIRECT_GID counter return comment \"PSW2_DIRECT\""
 
+	nft_result || return 1
 	log_i18n 0 "%s firewall rules load complete!" "nftables"
 }
 
 del_firewall_rule() {
-	for nft in "dstnat" "srcnat" "nat_output" "mangle_prerouting" "mangle_output"; do
-		local handles=$(nft -a list chain $NFTABLE_NAME ${nft} 2>/dev/null | grep -E "PSW2_" | awk -F '# handle ' '{print$2}')
-		for handle in $handles; do
-			nft delete rule $NFTABLE_NAME ${nft} handle ${handle} 2>/dev/null
-		done
-	done
+	local status=0 tables table_state chain_state chain_name handles handle
+	# Distinguish a missing table from a failed query. Only inspect this table,
+	# and never delete foreign chains to make an owned set appear removable.
+	tables=$(nft list tables 2>/dev/null) || status=1
+	if [ "$status" = 0 ] && printf '%s\n' "$tables" | grep -Fxq "table $NFTABLE_NAME"; then
+		if table_state=$(nft -a list table $NFTABLE_NAME 2>/dev/null); then
+			for chain_name in "dstnat" "srcnat" "nat_output" "mangle_prerouting" "mangle_output"; do
+				printf '%s\n' "$table_state" | grep -Eq "^[[:space:]]*chain ${chain_name}[[:space:]]*\\{" || continue
+				if chain_state=$(nft -a list chain $NFTABLE_NAME ${chain_name} 2>/dev/null); then
+					handles=$(printf '%s\n' "$chain_state" | grep -E "PSW2_" | awk -F '# handle ' '{print$2}')
+					for handle in $handles; do
+						nft delete rule $NFTABLE_NAME ${chain_name} handle ${handle} 2>/dev/null || status=1
+					done
+				else
+					status=1
+				fi
+			done
 
-	for handle in $(nft -a list chains | grep -E "chain PSW2_" | grep -v "PSW2_RULE" | awk -F '# handle ' '{print$2}'); do
-		nft delete chain $NFTABLE_NAME handle ${handle} 2>/dev/null
-	done
+			for handle in $(printf '%s\n' "$table_state" | grep -E "chain PSW2_" | grep -v "PSW2_RULE" | awk -F '# handle ' '{print$2}'); do
+				nft delete chain $NFTABLE_NAME handle ${handle} 2>/dev/null || status=1
+			done
 
-	# Need to be removed at the end, otherwise it will show "Resource busy"
-	nft delete chain $NFTABLE_NAME handle $(nft -a list chains | grep -E "PSW2_RULE" | awk -F '# handle ' '{print$2}') 2>/dev/null
+			# Need to be removed at the end, otherwise it will show "Resource busy".
+			for handle in $(printf '%s\n' "$table_state" | grep -E "chain PSW2_RULE " | awk -F '# handle ' '{print$2}'); do
+				nft delete chain $NFTABLE_NAME handle ${handle} 2>/dev/null || status=1
+			done
+		else
+			status=1
+		fi
+	fi
 
 	ip rule del fwmark ${FWMARK} 2>/dev/null
 	ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null
@@ -917,19 +987,20 @@ del_firewall_rule() {
 	ip -6 rule del fwmark ${FWMARK} 2>/dev/null
 	ip -6 route del local ::/0 dev lo table 999 2>/dev/null
 
-	destroy_nftset $NFTSET_LOCAL
-	destroy_nftset $NFTSET_WAN
-	destroy_nftset $NFTSET_DIRECT
-	destroy_nftset $NFTSET_VPS
+	destroy_nftset $NFTSET_LOCAL || status=1
+	destroy_nftset $NFTSET_WAN || status=1
+	destroy_nftset $NFTSET_DIRECT || status=1
+	destroy_nftset $NFTSET_VPS || status=1
 
-	destroy_nftset $NFTSET_LOCAL6
-	destroy_nftset $NFTSET_WAN6
-	destroy_nftset $NFTSET_DIRECT6
-	destroy_nftset $NFTSET_VPS6
+	destroy_nftset $NFTSET_LOCAL6 || status=1
+	destroy_nftset $NFTSET_WAN6 || status=1
+	destroy_nftset $NFTSET_DIRECT6 || status=1
+	destroy_nftset $NFTSET_VPS6 || status=1
 
 	del_script_mwan3
 
-	log_i18n 0 "Delete %s rules is complete." "nftables"
+	[ "$status" = 0 ] && log_i18n 0 "Delete %s rules is complete." "nftables"
+	return "$status"
 }
 
 flush_nftset() {
@@ -949,10 +1020,10 @@ flush_include() {
 }
 
 gen_include() {
-	flush_include
+	flush_include || return 1
 	local nft_chain_file=$TMP_PATH/PSW2_RULE.nft
-	echo '#!/bin/sh' > $nft_chain_file
-	nft list table $NFTABLE_NAME >> $nft_chain_file
+	echo '#!/bin/sh' > $nft_chain_file || return 1
+	nft list table $NFTABLE_NAME >> $nft_chain_file || return 1
 
 	local __nft=" "
 	__nft=$(cat <<- EOF
@@ -962,7 +1033,7 @@ gen_include() {
 	EOF
 	)
 
-	cat <<-EOF >> $FWI
+	cat <<-EOF >> $FWI || return 1
 	${__nft}
 
 	return 0
@@ -972,22 +1043,30 @@ gen_include() {
 
 start() {
 	[ "$ENABLED_DEFAULT_ACL" == 0 -a "$ENABLED_ACLS" == 0 ] && return
+	nft_begin || return 1
 	add_firewall_rule || return 1
-	gen_include
+	nft_result || return 1
+	gen_include || return 1
+	rm -f "$NFT_ERROR_FILE"
 }
 
 stop() {
 	[ -z "$(command -v log_i18n)" ] && . "$UTILS_PATH"
-	del_firewall_rule
+	local status=0
+	nft_begin || return 1
+	del_firewall_rule || status=1
 	[ $(config_n_get @global[0] flush_set "0") = "1" ] && {
 		uci -q delete ${CONFIG}.@global[0].flush_set
 		uci -q commit ${CONFIG}
 		#flush_table
-		flush_nftset
+		flush_nftset || status=1
 		rm -rf $TMP_PATH2/singbox*
 		rm -rf $TMP_PATH2/geo_output
 	}
-	flush_include
+	flush_include || status=1
+	nft_result || status=1
+	rm -f "$NFT_ERROR_FILE"
+	return "$status"
 }
 
 arg1=$1

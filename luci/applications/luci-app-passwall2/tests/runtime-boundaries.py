@@ -130,14 +130,15 @@ acl_node() { return 1; }
 if load_acl; then exit 9; fi
 """
         shell(failed)
-        start = function(file, "start") + """
+        start = (function(file, "nft_begin") if file == "nftables.sh" else "") + function(file, "start") + """
+TMP_PATH=$1
 ENABLED_DEFAULT_ACL=1
 ENABLED_ACLS=1
 add_firewall_rule() { return 1; }
 gen_include() { printf 'UNEXPECTED_SUCCESS'; }
 if start; then exit 9; fi
 """
-        assert shell(start) == b""
+        assert shell(start, output / "start-failure") == b""
     print("PASS shipped ACL loader: source-set direction, IPv4 scope and startup failure propagation")
 
     comments = function("iptables.sh", "comment") + '\ncomment "$1"\n'
@@ -157,4 +158,5 @@ if start; then exit 9; fi
     assert subargs[subargs.index("--user-agent") + 1].encode() == remark
     print("PASS process boundaries: normal comments, exact curl argv, verified TLS flags and user agent")
 
+subprocess.run([sys.executable, str(root / "tests/test_nft_failure.py")], check=True)
 print("PASS runtime boundary regression suite")

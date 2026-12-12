@@ -962,10 +962,13 @@ start() {
 }
 
 stop() {
-	local dns_status=0
+	local dns_status=0 firewall_status=0 backend
 	clean_log
 	eval_cache_var
-	[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh stop
+	backend="$USE_TABLES"
+	if [ -n "$backend" ]; then
+		(source "$APP_PATH/${backend}.sh" stop) || firewall_status=1
+	fi
 	delete_ip2route
 	# Kill the SS plugin process
 	# kill_all xray-plugin v2ray-plugin obfs-local shadow-tls
@@ -991,8 +994,15 @@ stop() {
 		[ -n "${bak_bridge_nf_ip6t}" ] && sysctl -w net.bridge.bridge-nf-call-ip6tables=${bak_bridge_nf_ip6t} >/dev/null 2>&1
 	}
 	rm -rf $TMP_PATH
-	log_i18n 0 "Clearing and closing related programs and cache complete."
-	exit "$dns_status"
+	if [ "$firewall_status" != 0 ]; then
+		# Keep only the backend identity. The next explicit request must retry
+		# residual cleanup before it is allowed to launch a new generation.
+		set_cache_var "USE_TABLES" "$backend"
+	else
+		[ "$dns_status" = 0 ] && log_i18n 0 "Clearing and closing related programs and cache complete."
+	fi
+	[ "$firewall_status" = 0 ] && [ "$dns_status" = 0 ]
+	exit "$?"
 }
 
 get_direct_dns() {
