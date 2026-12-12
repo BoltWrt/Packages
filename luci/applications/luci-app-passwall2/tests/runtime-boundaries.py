@@ -69,7 +69,8 @@ gen_shunt_list() { :; }
 has_1_65535() { [ "$1" = 1:65535 ]; }
 nft() { printf '%s\\n' "$*"; }
 """
-    script = helpers + function("nftables.sh", "load_acl") + """
+    nft_helpers = helpers + function("nftables.sh", "nft_comment")
+    script = nft_helpers + function("nftables.sh", "load_acl") + """
 TMP_ACL_PATH=$1
 NFTABLE_NAME='inet passwall2'
 load_acl
@@ -81,7 +82,7 @@ load_acl
     # IPv6 enabled. The earlier bypass-only case cannot reach those branches.
     # Consume the compiler's actual var file and the shipped cache reader, then
     # execute the complete shipped loader in the target shell implementation.
-    family_helpers = helpers.replace("get_cache_var() { :; }\n", "")
+    family_helpers = nft_helpers.replace("get_cache_var() { :; }\n", "")
     family_script = (family_helpers + function("utils.sh", "get_cache_var") +
                      function("nftables.sh", "factor") + function("nftables.sh", "REDIRECT") +
                      function("nftables.sh", "add_shunt_t_rule") + function("nftables.sh", "load_acl") + """
@@ -124,6 +125,61 @@ load_acl
             assert any('ip saddr @devices' in rule for rule in captured)
             assert all('ip daddr @devices' not in rule for rule in captured)
         print("PASS BusyBox ash complete ACL loader: " + label + ", cached DNS port, active node, ICMP/ICMPv6 family scope")
+
+    # nft's native grammar does not decode shell/C-style string escapes.
+    # Exercise the complete consumers, including shunts and translated labels,
+    # while preserving the compiler's original shell assignments and log data.
+    raw_comment = "访问 控制 '客人' \"引号\" \\peer * [ab] price $7\n第二行\r末"
+    local_comment = "本机 \"Local\" \\path"
+    normalized = lambda value: '"' + value.replace('"', '＂').replace('\n', ' ').replace('\r', ' ') + '"'
+    for value in ("ordinary", raw_comment, "trailing\\", ""):
+        assert shell(function("nftables.sh", "nft_comment") + '\nnft_comment "$1"\n', value).decode() == normalized(value)
+    comment_script = family_script[:-len("load_acl\n")] + r'''
+CAPTURE=$3
+LOGS=$4
+LOCAL_COMMENT=$5
+is_tproxy=$6
+nft() { printf '%s\0' "$#" "$@" >> "$CAPTURE"; }
+log() { printf '%s\0' "$@" >> "$LOGS"; }
+i18n() {
+    if [ "$1" = Local ]; then printf '%s' "$LOCAL_COMMENT";
+    else local format=$1; shift; printf "$format" "$@"; fi
+}
+load_acl
+'''
+    for label, tproxy, dns in (("redirect", "", True), ("tproxy", "1", True), ("no-dns", "", False)):
+        case = output / ("comments-" + label)
+        shutil.copytree(output / "remark", case)
+        (case / "fixture/source_list").write_text("any\n")
+        assignments = dict(remarks=raw_comment, node_remarks=raw_comment, local_proxy="1",
+                           tcp_no_redir_ports="80", udp_no_redir_ports="123", udp_redir_ports="53",
+                           shunt_list4="quoted4:redirect", shunt_list6="quoted6:redirect")
+        if not dns:
+            assignments["use"] = ""
+        var = case / "fixture/var"
+        with var.open("a") as file:
+            file.write("".join(name + "=" + shlex.quote(value) + "\n" for name, value in assignments.items()))
+        original = var.read_bytes()
+        capture, logs = case / "argv", case / "logs"
+        shell(comment_script, case, cache, capture, logs, local_comment, tproxy)
+        fields = capture.read_bytes().split(b"\0")[:-1]
+        commands = []
+        while fields:
+            count = int(fields.pop(0))
+            assert count == 1, (label, "nft command was split or globbed", fields[:count])
+            commands.append(fields.pop(0).decode())
+        dynamic = [command for command in commands if command.endswith("comment " + normalized(raw_comment))]
+        assert dynamic and all('"' not in command.rsplit('comment "', 1)[-1][:-1] for command in dynamic)
+        shunts = [command for command in dynamic if "@quoted" in command]
+        assert len(shunts) == 6, (label, "ICMP/TCP/UDP IPv4/IPv6 shunt consumers were not reached", shunts)
+        locals_ = [command for command in commands if command.endswith("comment " + normalized(local_comment))]
+        assert len(locals_) == (8 if tproxy else 6), (label, locals_)
+        dns_rules = [command for command in dynamic if " PSW2_DNS " in command]
+        assert len(dns_rules) == 2 and all(("redirect to :12053" if dns else "counter return") in command for command in dns_rules)
+        assert var.read_bytes() == original
+        assert raw_comment.encode() in logs.read_bytes(), "diagnostic encoding changed original log data"
+    print("PASS BusyBox ash nft comment consumers: exact label normalization, original data, single argv, all shunts and Local paths")
+
     for file in ("nftables.sh", "iptables.sh"):
         failed = helpers + function(file, "load_acl") + """
 acl_node() { return 1; }
