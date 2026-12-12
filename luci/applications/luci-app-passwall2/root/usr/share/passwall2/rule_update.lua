@@ -58,7 +58,7 @@ local function curl(url, file)
 	local http_code = 0
 	local header_str = ""
 	local args = {
-		"-skL",
+		"-sL",
 		"--retry 3",
 		"--connect-timeout 3",
 		"--max-time 300",
@@ -69,7 +69,7 @@ local function curl(url, file)
 		"-w '\\n%{http_code}'"
 	}
 	if file then
-		args[#args + 1] = "-o " .. file
+		args[#args + 1] = "-o " .. api.util.shellquote(file)
 	end
 	local return_code, result = api.curl_auto(url, nil, args)
 	if result and result ~= "" then
@@ -273,11 +273,11 @@ local function fetch_geofile(geo_name, geo_type, url)
 end
 
 local function fetch_geoip()
-	fetch_geofile("geoip.dat", "geoip", geoip_url)
+	return fetch_geofile("geoip.dat", "geoip", geoip_url)
 end
 
 local function fetch_geosite()
-	fetch_geofile("geosite.dat", "geosite", geosite_url)
+	return fetch_geofile("geosite.dat", "geosite", geosite_url)
 end
 
 local function remove_tmp_geofile(name)
@@ -304,23 +304,25 @@ if geoip_update == "0" and geosite_update == "0" then
 end
 
 log(0, api.i18n.translate("Start updating the rules..."))
+local update_failed = false
 local function safe_call(func, err_msg)
-	xpcall(func, function(e)
+	local ok, result = xpcall(func, function(e)
 		log(1, e)
 		log(1, debug.traceback())
 		log(1, err_msg)
 	end)
+	return ok and result == 0
 end
 
 if geoip_update == "1" then
 	log(1, api.i18n.translatef("%s Start updating...", "geoip"))
-	safe_call(fetch_geoip, api.i18n.translatef("%s update error!", "geoip"))
+	if not safe_call(fetch_geoip, api.i18n.translatef("%s update error!", "geoip")) then update_failed = true end
 	remove_tmp_geofile("geoip")
 end
 
 if geosite_update == "1" then
 	log(1, api.i18n.translatef("%s Start updating...", "geosite"))
-	safe_call(fetch_geosite, api.i18n.translatef("%s update error!", "geosite"))
+	if not safe_call(fetch_geosite, api.i18n.translatef("%s update error!", "geosite")) then update_failed = true end
 	remove_tmp_geofile("geosite")
 end
 
@@ -332,10 +334,15 @@ if reboot == 1 then
 	uci_set("@global[0]", "flush_set", "1")
 end
 uci_save(true)
-log(0, api.i18n.translate("The rules have been updated..."))
+if update_failed then
+	log(0, api.i18n.translate("Rule Update") .. ": " .. api.i18n.translate("Update failed"))
+else
+	log(0, api.i18n.translate("The rules have been updated..."))
+end
 
 update_lock:close()
 if reboot == 1 then
 	local action = arg3 == "cron" and " cron" or ""
 	sys.call("/etc/init.d/passwall2 restart" .. action .. " > /dev/null 2>&1 &")
 end
+if update_failed then os.exit(1) end

@@ -35,10 +35,14 @@ config_t_get() {
 }
 
 eval_set_val() {
-	for i in $@; do
-		for j in $i; do
-			eval $j
-		done
+	local __pw_arg __pw_key __pw_value
+	for __pw_arg in "$@"; do
+		case "$__pw_arg" in *=*) ;; *) return 1 ;; esac
+		__pw_key=${__pw_arg%%=*}
+		case "$__pw_key" in ''|[0-9]*|*[!a-zA-Z0-9_]*|__pw_*) return 1 ;; esac
+		__pw_value=${__pw_arg#*=}
+		# Only the validated variable name is code. Expand the value once, as data.
+		eval "$__pw_key=\$__pw_value"
 	done
 }
 

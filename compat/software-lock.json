@@ -1,9 +1,9 @@
 {
   "checked_date": "2026-11-11",
-  "product_candidate": "4.1.0",
+  "product_candidate": "4.1.1",
   "passwall2": {
     "version": "26.11.11",
-    "release": 4,
+    "release": 17,
     "upstream_tag": "26.11.11-1",
     "commit": "24baf7cffdb34272adb8f8b31d6ad901596c3f61",
     "source_sha256": "d0341d1d0b4b8bf08948ebf05b06f734757c1c60f6759f21a0b32a77f6ea916c",
@@ -17,7 +17,19 @@
       "reject unsupported Sing-Box TLS pinning instead of disabling certificate validation",
       "binary-safe SHA256 fingerprint conversion",
       "default RAW TCP header for migrated Xray servers with an omitted disguise field",
-      "legacy forwarding port sentinels and ACL mode/source migration with global-off intent, live inherited ports and matching explicit-node sharing"
+      "legacy forwarding port sentinels and ACL mode/source migration with global-off intent, live inherited ports and matching explicit-node sharing",
+      "quoted runtime configuration boundaries and verified subscription/rule HTTPS downloads",
+      "inherited ACL node activation, IPv4 source-set firewall matching and DNS/ICMP address-family confinement",
+      "bounded transactional backup restore with native UCI validation and preservation of the local client stop intent",
+      "serialized service requests and recoverable DNS runtime ownership",
+      "nftables mutation failure propagation and retryable failed firewall cleanup",
+      "native nft comment labels with preserved configuration data and shunt argument boundaries",
+      "preserve DoH URL queries in Sing-Box global and node-resolver request paths",
+      "stop only owned runtime processes and retain failed cleanup for retry",
+      "preserve ordinary quoted and multiline dropdown labels across Lua and JavaScript",
+      "legacy iptables provider selection without a conflicting nft alias",
+      "legacy iptables mutation failure propagation, precise owned-rule cleanup, retryable residual cleanup and IPv4 ACL family confinement",
+      "retain a failed legacy ipset cache cleanup request until successful explicit retry"
     ],
     "backend_policy": "upstream: sing-box, Xray, SS-Rust, SSR; no restored standalone backends",
     "migration_backups": false
@@ -44,6 +56,7 @@
   },
   "smartdns_luci": {
     "version": "1.2026.48.3",
+    "release": 2,
     "commit": "8f0c70281189fbdc1cd102bc134c1f6cac3a4640"
   },
   "geoip": "202611050019",

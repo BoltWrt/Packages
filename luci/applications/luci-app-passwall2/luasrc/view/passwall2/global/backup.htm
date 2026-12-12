@@ -120,7 +120,8 @@ local api = map.api
 
 	function dl_backup(btn) {
 		fetch('<%= api.url("create_backup") %>', {
-			method: 'POST'
+			method: 'POST',
+			body: new URLSearchParams({ token: '<%=token%>' })
 		})
 		.then(response => {
 			if (!response.ok) {
@@ -179,61 +180,44 @@ local api = map.api
 			return;
 		}
 
-		const reader = new FileReader();
-		reader.onload = function (e) {
-			const binaryString = e.target.result; // ArrayBuffer
-			const binary = new Uint8Array(binaryString);
-			let binaryText = "";
-			for (let i = 0; i < binary.length; i++) {
-				binaryText += String.fromCharCode(binary[i]);
-			}
-
-			const base64Data = btoa(binaryText);
-
-			const targetByteSize = 64 * 1024; // Slice Size 64KB
-			let chunkSize = Math.floor(targetByteSize * 4 / 3);
-			chunkSize = chunkSize + (4 - (chunkSize % 4)) % 4;
-			const totalChunks = Math.ceil(base64Data.length / chunkSize);
-			let currentChunk = 0;
-
-			function sendNextChunk() {
-				if (currentChunk < totalChunks) {
-					const chunk = base64Data.substring(currentChunk * chunkSize, (currentChunk + 1) * chunkSize);
-					const xhr = new XMLHttpRequest();
-					xhr.open("POST", '<%= api.url("restore_backup") %>', true);
-					xhr.onreadystatechange = function () {
-						if (xhr.readyState === 4) {
-							if (xhr.status === 200) {
-								const resp = JSON.parse(xhr.responseText);
-								if (resp.status === "success") {
-									currentChunk++;
-									document.getElementById("upload-btn").value = "Uploading... " + Math.floor((currentChunk / totalChunks) * 100) + "%";
-									sendNextChunk();
-								} else {
-									alert("Upload error: " + resp.message);
-									document.getElementById("upload-btn").value = "<%:UL Restore%>";
-								}
-							} else {
-								alert("Upload failed with status " + xhr.status);
-								document.getElementById("upload-btn").value = "<%:UL Restore%>";
-							}
-						}
-					};
-					const formData = new FormData();
-					formData.append("filename", file.name);
-					formData.append("chunk", chunk);
-					formData.append("chunk_index", currentChunk);
-					formData.append("total_chunks", totalChunks);
-					xhr.send(formData);
-				} else {
-					//alert("Upload completed.");
-					document.getElementById("upload-btn").value = "<%:UL Restore%>";
-					window.location.href = '<%= api.url("log") %>'
+		if (!file.size) return;
+		const button = document.getElementById("upload-btn");
+		if (button.disabled) return;
+		button.disabled = true;
+		const chunkSize = 64 * 1024;
+		const totalChunks = Math.ceil(file.size / chunkSize);
+		let uploadId = '';
+		const send = async function () {
+			try {
+				for (let index = 0; index < totalChunks; index++) {
+					const bytes = new Uint8Array(await file.slice(index * chunkSize, (index + 1) * chunkSize).arrayBuffer());
+					let binary = '';
+					for (const byte of bytes) binary += String.fromCharCode(byte);
+					const form = new FormData();
+					for (const [key, value] of Object.entries({ token: '<%=token%>', upload_id: uploadId,
+						chunk: btoa(binary), chunk_index: String(index), total_chunks: String(totalChunks), total_size: String(file.size) }))
+						form.append(key, value);
+					const response = await fetch('<%= api.url("restore_backup") %>', { method: 'POST', body: form });
+					if (!response.ok) throw new Error('Upload failed with status ' + response.status);
+					const result = await response.json();
+					if (result.status !== 'success') throw new Error(result.message || 'Restore failed');
+					if (!/^[a-f0-9]{32}$/.test(result.upload_id) || (uploadId && uploadId !== result.upload_id))
+						throw new Error('Invalid upload transaction');
+					uploadId = result.upload_id;
+					const complete = index + 1 === totalChunks;
+					if (result.complete !== complete || (!complete && result.next_chunk !== index + 1))
+						throw new Error('Incomplete upload transaction');
+					button.value = 'Uploading... ' + Math.floor((index + 1) / totalChunks * 100) + '%';
 				}
+				window.location.href = '<%= api.url("log") %>';
+			} catch (error) {
+				alert(error.message);
+			} finally {
+				button.disabled = false;
+				button.value = "<%:UL Restore%>";
 			}
-			sendNextChunk();
 		};
-		reader.readAsArrayBuffer(file);
+		send();
 	}
 
 </script>

@@ -20,6 +20,37 @@ FWI=$(uci -q get firewall.passwall2.path 2>/dev/null)
 FAKE_IP="198.18.0.0/16"
 FAKE_IP_6="2001:2::/48"
 
+# A failed mutation must survive later commands, pipelines and background jobs.
+# Queries may legitimately find no table/chain/set and keep their normal status.
+nft() {
+	local status
+	command nft "$@"
+	status=$?
+	if [ "$status" != 0 ] && [ -n "$NFT_ERROR_FILE" ]; then
+		case "$1 $2" in
+			list\ *|-a\ list) ;;
+			*) printf '%s\n' "$status" >> "$NFT_ERROR_FILE" ;;
+		esac
+	fi
+	return "$status"
+}
+
+nft_begin() {
+	mkdir -p "$TMP_PATH" || return 1
+	NFT_ERROR_FILE="$TMP_PATH/.nft-error.$$"
+	: > "$NFT_ERROR_FILE"
+}
+
+nft_result() {
+	[ -z "$NFT_ERROR_FILE" ] || { [ -f "$NFT_ERROR_FILE" ] && [ ! -s "$NFT_ERROR_FILE" ]; }
+}
+
+nft_comment() {
+	# nft 1.1.6 native strings do not decode escapes. Normalize only the
+	# diagnostic label; callers keep the original configuration and log text.
+	printf '"%s"' "$(printf '%s' "$1" | tr '\n\r' '  ' | sed 's/"/＂/g')"
+}
+
 factor() {
 	local ports="$1"
 	if [ -z "$1" ] || [ -z "$2" ] || [ "$ports" = "1:65535" ]; then
@@ -120,10 +151,24 @@ REDIRECT() {
 }
 
 destroy_nftset() {
+	local status=0 tables table_state
 	for i in "$@"; do
-		nft flush set $NFTABLE_NAME $i 2>/dev/null
-		nft delete set $NFTABLE_NAME $i 2>/dev/null
+		if nft list set $NFTABLE_NAME $i >/dev/null 2>&1; then
+			nft flush set $NFTABLE_NAME $i 2>/dev/null || status=1
+			nft delete set $NFTABLE_NAME $i 2>/dev/null || status=1
+		else
+			# Only a successful table snapshot can establish that a failed set
+			# query means absence. An unreadable existing set must remain retryable.
+			tables=$(nft list tables 2>/dev/null) || { status=1; continue; }
+			if printf '%s\n' "$tables" | grep -Fxq "table $NFTABLE_NAME"; then
+				table_state=$(nft list table $NFTABLE_NAME 2>/dev/null) || { status=1; continue; }
+				if printf '%s\n' "$table_state" | awk -v name="$i" '$1 == "set" && $2 == name { found=1 } END { exit !found }'; then
+					status=1
+				fi
+			fi
+		fi
 	done
+	return "$status"
 }
 
 gen_nft_tables() {
@@ -258,28 +303,31 @@ gen_shunt_list() {
 
 add_shunt_t_rule() {
 	local shunt_args=${1}
-	local t_args=${2}
+	local t_args="${2#nft }"
 	local t_jump_args=${3}
 	local t_comment=${4}
 	[ -n "${shunt_args}" ] && {
-		[ -n "${t_comment}" ] && t_comment="comment \"$t_comment\""
+		[ -n "${t_comment}" ] && t_comment="comment $(nft_comment "$t_comment")"
 		for j in ${shunt_args}; do
 			local _set_name=$(echo ${j} | awk -F ':' '{print $1}')
 			local _outbound=$(echo ${j} | awk -F ':' '{print $2}')
 			[ -n "${_set_name}" ] && [ -n "${_outbound}" ] && {
 				local _t_arg="${t_jump_args}"
 				[ "${_outbound}" = "direct" ] && _t_arg="counter return"
-				${t_args} @${_set_name} ${_t_arg} ${t_comment}
+				nft "${t_args} @${_set_name} ${_t_arg} ${t_comment}"
 			}
 		done
 	}
 }
 
 load_acl() {
+	local flag remarks comment interface tcp_no_redir_ports udp_no_redir_ports tcp_redir_ports udp_redir_ports
+	local client_proxy local_proxy node use node_remarks redir_port
 	log_i18n 1 "Access Control:"
-	acl_node
+	acl_node || return 1
 	for sid in $(jsonfilter -s "${ACL_JSON}" -e '$.acl[*].flag'); do
-		eval $(cat "${TMP_ACL_PATH}/${sid}/var")
+		. "${TMP_ACL_PATH}/${sid}/var"
+		comment=$(nft_comment "$remarks")
 
 		[ -z "$(get_cache_var "node_${node}_gen_shunt_list")" ] && [ -n "${node}" ] && gen_shunt_list "${node}" shunt_list4 shunt_list6
 		[ -n "${use}" ] && local dns_redirect_port=$(get_cache_var "ACL_${use}_dns_port")
@@ -307,7 +355,7 @@ load_acl() {
 				fi
 			}
 
-			local comment_l="$(i18n "Local")"
+			local comment_l="$(nft_comment "$(i18n "Local")")"
 
 			if [ -n "$node" ] && ([ -z "$no_tcp_local_proxy" ] || [ -z "$no_udp_local_proxy" ]); then
 				[ -n "$dns_redirect_port" ] && {
@@ -353,8 +401,8 @@ load_acl() {
 				nft "add rule $NFTABLE_NAME $nft_chain ip protocol tcp $(factor $tcp_redir_ports "tcp dport") ${nft_j}"
 				[ -z "${is_tproxy}" ] && nft "add rule $NFTABLE_NAME nat_output ip daddr != @$NFTSET_DIRECT ip protocol tcp counter jump PSW2_OUTPUT_NAT"
 				[ -n "${is_tproxy}" ] && {
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol tcp iif lo $(REDIRECT $redir_port TPROXY4) comment \"${comment_l}\""
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol tcp iif lo counter return comment \"${comment_l}\""
+					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol tcp iif lo $(REDIRECT $redir_port TPROXY4) comment ${comment_l}"
+					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol tcp iif lo counter return comment ${comment_l}"
 					nft "add rule $NFTABLE_NAME mangle_output ip daddr != @$NFTSET_DIRECT ip protocol tcp counter jump PSW2_OUTPUT_MANGLE comment \"PSW2_OUTPUT_MANGLE\""
 				}
 
@@ -362,8 +410,8 @@ load_acl() {
 					nft "add rule $NFTABLE_NAME PSW2_OUTPUT_MANGLE_V6 meta l4proto tcp ip6 daddr $FAKE_IP_6 jump PSW2_RULE"
 					add_shunt_t_rule "${shunt_list6}" "nft add rule $NFTABLE_NAME PSW2_OUTPUT_MANGLE_V6 meta l4proto tcp $(factor $tcp_redir_ports "tcp dport") ip6 daddr" "counter jump PSW2_RULE"
 					nft "add rule $NFTABLE_NAME PSW2_OUTPUT_MANGLE_V6 meta l4proto tcp $(factor $tcp_redir_ports "tcp dport") counter jump PSW2_RULE"
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp iif lo $(REDIRECT $redir_port TPROXY6) comment \"${comment_l}\""
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp iif lo counter return comment \"${comment_l}\""
+					nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp iif lo $(REDIRECT $redir_port TPROXY6) comment ${comment_l}"
+					nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp iif lo counter return comment ${comment_l}"
 				}
 
 				[ -d "${TMP_IFACE_PATH}" ] && {
@@ -381,16 +429,16 @@ load_acl() {
 				nft "add rule $NFTABLE_NAME PSW2_OUTPUT_MANGLE ip protocol udp ip daddr $FAKE_IP counter jump PSW2_RULE"
 				add_shunt_t_rule "${shunt_list4}" "nft add rule $NFTABLE_NAME PSW2_OUTPUT_MANGLE ip protocol udp $(factor $udp_redir_ports "udp dport") ip daddr" "counter jump PSW2_RULE"
 				nft "add rule $NFTABLE_NAME PSW2_OUTPUT_MANGLE ip protocol udp $(factor $udp_redir_ports "udp dport") counter jump PSW2_RULE"
-				nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp iif lo $(REDIRECT $redir_port TPROXY4) comment \"${comment_l}\""
-				nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp iif lo counter return comment \"${comment_l}\""
+				nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp iif lo $(REDIRECT $redir_port TPROXY4) comment ${comment_l}"
+				nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp iif lo counter return comment ${comment_l}"
 				nft "add rule $NFTABLE_NAME mangle_output ip daddr != @$NFTSET_DIRECT ip protocol udp counter jump PSW2_OUTPUT_MANGLE comment \"PSW2_OUTPUT_MANGLE\""
 
 				[ "$PROXY_IPV6" == "1" ] && {
 					nft "add rule $NFTABLE_NAME PSW2_OUTPUT_MANGLE_V6 meta l4proto udp ip6 daddr $FAKE_IP_6 jump PSW2_RULE"
 					add_shunt_t_rule "${shunt_list6}" "nft add rule $NFTABLE_NAME PSW2_OUTPUT_MANGLE_V6 meta l4proto udp $(factor $udp_redir_ports "udp dport") ip6 daddr" "counter jump PSW2_RULE"
 					nft "add rule $NFTABLE_NAME PSW2_OUTPUT_MANGLE_V6 meta l4proto udp $(factor $udp_redir_ports "udp dport") counter jump PSW2_RULE"
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp iif lo $(REDIRECT $redir_port TPROXY6) comment \"${comment_l}\""
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp iif lo counter return comment \"${comment_l}\""
+					nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp iif lo $(REDIRECT $redir_port TPROXY6) comment ${comment_l}"
+					nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp iif lo counter return comment ${comment_l}"
 				}
 
 				[ -d "${TMP_IFACE_PATH}" ] && {
@@ -435,7 +483,8 @@ load_acl() {
 					unset _iprange
 				elif [ -n "$(echo ${i} | grep '^ipset:')" ]; then
 					_ipset=$(echo ${i} | sed 's#ipset:##g')
-					_ipt_source="${_ipt_source}ip daddr @${_ipset}"
+					_ipt_source="${_ipt_source}ip saddr @${_ipset}"
+					_ipv4="1"
 					msg="${msg}Nftset$(i18n "[%s]," "${_ipset}")"
 					unset _ipset
 				elif [ -n "$(echo ${i} | grep '^ip:')" ]; then
@@ -458,8 +507,8 @@ load_acl() {
 
 				[ -n "$tcp_no_redir_ports" ] && {
 					if ! has_1_65535 "$tcp_no_redir_ports"; then
-						nft "add rule $NFTABLE_NAME $nft_prerouting_chain ${_ipt_source} ip protocol tcp $(factor $tcp_no_redir_ports "tcp dport") counter return comment \"$remarks\""
-						[ "$_ipv4" != "1" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 ${_ipt_source} meta l4proto tcp $(factor $tcp_no_redir_ports "tcp dport") counter return comment \"$remarks\""
+						nft "add rule $NFTABLE_NAME $nft_prerouting_chain ${_ipt_source} ip protocol tcp $(factor $tcp_no_redir_ports "tcp dport") counter return comment $comment"
+						[ "$_ipv4" != "1" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 ${_ipt_source} meta l4proto tcp $(factor $tcp_no_redir_ports "tcp dport") counter return comment $comment"
 						log 2 "${msg}$(i18n "not proxy %s port [%s]" "TCP" "${tcp_no_redir_ports}")"
 					else
 						# It will return when it ends, so no extra rules are needed.
@@ -470,8 +519,8 @@ load_acl() {
 
 				[ -n "$udp_no_redir_ports" ] && {
 					if ! has_1_65535 "$udp_no_redir_ports"; then
-						nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} $(factor $udp_no_redir_ports "udp dport") counter return comment \"$remarks\""
-						[ "$_ipv4" != "1" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} $(factor $udp_no_redir_ports "udp dport") counter return comment \"$remarks\"" 2>/dev/null
+						nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} $(factor $udp_no_redir_ports "udp dport") counter return comment $comment"
+						[ "$_ipv4" != "1" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} $(factor $udp_no_redir_ports "udp dport") counter return comment $comment" 2>/dev/null
 						log 2 "${msg}$(i18n "not proxy %s port [%s]" "UDP" "${udp_no_redir_ports}")"
 					else
 						# It will return when it ends, so no extra rules are needed.
@@ -483,14 +532,14 @@ load_acl() {
 				if ([ -z "$no_tcp_proxy" ] || [ -z "$no_udp_proxy" ]) && [ -n "$dns_redirect_port" ]; then
 					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} udp dport 53 counter accept"
 					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol tcp ${_ipt_source} tcp dport 53 counter accept"
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} udp dport 53 counter accept" 2>/dev/null
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} tcp dport 53 counter accept" 2>/dev/null
-					nft "add rule $NFTABLE_NAME PSW2_DNS meta l4proto udp ${_ipt_source} udp dport 53 counter redirect to :$dns_redirect_port comment \"$remarks\""
-					nft "add rule $NFTABLE_NAME PSW2_DNS meta l4proto tcp ${_ipt_source} tcp dport 53 counter redirect to :$dns_redirect_port comment \"$remarks\""
+					[ "$_ipv4" != "1" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} udp dport 53 counter accept" 2>/dev/null
+					[ "$_ipv4" != "1" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} tcp dport 53 counter accept" 2>/dev/null
+					nft "add rule $NFTABLE_NAME PSW2_DNS meta l4proto udp ${_ipt_source} udp dport 53 counter redirect to :$dns_redirect_port comment $comment"
+					nft "add rule $NFTABLE_NAME PSW2_DNS meta l4proto tcp ${_ipt_source} tcp dport 53 counter redirect to :$dns_redirect_port comment $comment"
 					log 2 "${msg}$(i18n "DNS will redirected to the dedicated DNS server [%s]." "${dns_redirect_port}")"
 				else
-					nft "add rule $NFTABLE_NAME PSW2_DNS meta l4proto udp ${_ipt_source} udp dport 53 counter return comment \"$remarks\"" 2>/dev/null
-					nft "add rule $NFTABLE_NAME PSW2_DNS meta l4proto tcp ${_ipt_source} tcp dport 53 counter return comment \"$remarks\"" 2>/dev/null
+					nft "add rule $NFTABLE_NAME PSW2_DNS meta l4proto udp ${_ipt_source} udp dport 53 counter return comment $comment" 2>/dev/null
+					nft "add rule $NFTABLE_NAME PSW2_DNS meta l4proto tcp ${_ipt_source} tcp dport 53 counter return comment $comment" 2>/dev/null
 				fi
 
 				[ -z "$no_tcp_proxy" ] && [ -n "$redir_port" ] && {
@@ -506,59 +555,60 @@ load_acl() {
 					fi
 
 					[ "$accept_icmp" = "1" ] && {
-						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT ip protocol icmp ${_ipt_source} ip daddr $FAKE_IP $(REDIRECT) comment \"$remarks\""
+						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT ip protocol icmp ${_ipt_source} ip daddr $FAKE_IP $(REDIRECT) comment $comment"
 						add_shunt_t_rule "${shunt_list4}" "nft add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT ip protocol icmp ${_ipt_source} ip daddr" "$(REDIRECT)" "$remarks"
-						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT ip protocol icmp ${_ipt_source} $(REDIRECT) comment \"$remarks\""
-						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT ip protocol icmp ${_ipt_source} return comment \"$remarks\""
+						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT ip protocol icmp ${_ipt_source} $(REDIRECT) comment $comment"
+						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT ip protocol icmp ${_ipt_source} return comment $comment"
 					}
 
-					[ "$accept_icmpv6" = "1" ] && [ "$PROXY_IPV6" == "1" ] && {
-						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT meta l4proto icmpv6 ${_ipt_source} ip6 daddr $FAKE_IP_6 $(REDIRECT) comment \"$remarks\"" 2>/dev/null
+					[ "$accept_icmpv6" = "1" ] && [ "$PROXY_IPV6" == "1" ] && [ "$_ipv4" != "1" ] && {
+						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT meta l4proto icmpv6 ${_ipt_source} ip6 daddr $FAKE_IP_6 $(REDIRECT) comment $comment" 2>/dev/null
 						add_shunt_t_rule "${shunt_list6}" "nft add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT meta l4proto icmpv6 ${_ipt_source} ip6 daddr" "$(REDIRECT)" "$remarks" 2>/dev/null
-						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT meta l4proto icmpv6 ${_ipt_source} $(REDIRECT) comment \"$remarks\"" 2>/dev/null
-						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT meta l4proto icmpv6 ${_ipt_source} return comment \"$remarks\"" 2>/dev/null
+						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT meta l4proto icmpv6 ${_ipt_source} $(REDIRECT) comment $comment" 2>/dev/null
+						nft "add rule $NFTABLE_NAME PSW2_ICMP_REDIRECT meta l4proto icmpv6 ${_ipt_source} return comment $comment" 2>/dev/null
 					}
 
-					nft "add rule $NFTABLE_NAME $nft_chain ip protocol tcp ${_ipt_source} ip daddr $FAKE_IP ${nft_j} comment \"$remarks\""
+					nft "add rule $NFTABLE_NAME $nft_chain ip protocol tcp ${_ipt_source} ip daddr $FAKE_IP ${nft_j} comment $comment"
 					add_shunt_t_rule "${shunt_list4}" "nft add rule $NFTABLE_NAME $nft_chain ip protocol tcp ${_ipt_source} $(factor $tcp_redir_ports "tcp dport") ip daddr" "${nft_j}" "$remarks"
-					nft "add rule $NFTABLE_NAME $nft_chain ip protocol tcp ${_ipt_source} $(factor $tcp_redir_ports "tcp dport") ${nft_j} comment \"$remarks\""
-					[ -n "${is_tproxy}" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol tcp ${_ipt_source} $(REDIRECT $redir_port TPROXY4) comment \"$remarks\""
+					nft "add rule $NFTABLE_NAME $nft_chain ip protocol tcp ${_ipt_source} $(factor $tcp_redir_ports "tcp dport") ${nft_j} comment $comment"
+					[ -n "${is_tproxy}" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol tcp ${_ipt_source} $(REDIRECT $redir_port TPROXY4) comment $comment"
 
 					[ "$PROXY_IPV6" == "1" ] && [ "$_ipv4" != "1" ] &&  {
-						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} ip6 daddr $FAKE_IP_6 counter jump PSW2_RULE comment \"$remarks\""
+						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} ip6 daddr $FAKE_IP_6 counter jump PSW2_RULE comment $comment"
 						add_shunt_t_rule "${shunt_list6}" "nft add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} $(factor $tcp_redir_ports "tcp dport") ip6 daddr" "counter jump PSW2_RULE" "$remarks" 2>/dev/null
-						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} $(factor $tcp_redir_ports "tcp dport") counter jump PSW2_RULE comment \"$remarks\"" 2>/dev/null
-						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} $(REDIRECT $redir_port TPROXY) comment \"$remarks\"" 2>/dev/null
+						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} $(factor $tcp_redir_ports "tcp dport") counter jump PSW2_RULE comment $comment" 2>/dev/null
+						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} $(REDIRECT $redir_port TPROXY) comment $comment" 2>/dev/null
 					}
 					log 2 "${msg2}"
 				}
-				nft "add rule $NFTABLE_NAME $nft_prerouting_chain ip protocol tcp ${_ipt_source} counter return comment \"$remarks\""
-				[ "$_ipv4" != "1" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} counter return comment \"$remarks\"" 2>/dev/null
+				nft "add rule $NFTABLE_NAME $nft_prerouting_chain ip protocol tcp ${_ipt_source} counter return comment $comment"
+				[ "$_ipv4" != "1" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto tcp ${_ipt_source} counter return comment $comment" 2>/dev/null
 
 				[ -z "$no_udp_proxy" ] && [ -n "$redir_port" ] && {
 					msg2="${msg}$(i18n "Use the %s node [%s]" "UDP" "${node_remarks}")(TPROXY:${redir_port})"
 
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} ip daddr $FAKE_IP counter jump PSW2_RULE comment \"$remarks\""
+					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} ip daddr $FAKE_IP counter jump PSW2_RULE comment $comment"
 					add_shunt_t_rule "${shunt_list4}" "nft add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} $(factor $udp_redir_ports "udp dport") ip daddr" "counter jump PSW2_RULE" "$remarks"
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} $(factor $udp_redir_ports "udp dport") counter jump PSW2_RULE comment \"$remarks\""
-					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} $(REDIRECT $redir_port TPROXY4) comment \"$remarks\""
+					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} $(factor $udp_redir_ports "udp dport") counter jump PSW2_RULE comment $comment"
+					nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} $(REDIRECT $redir_port TPROXY4) comment $comment"
 
 					[ "$PROXY_IPV6" == "1" ] && [ "$_ipv4" != "1" ] && {
-						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} ip6 daddr $FAKE_IP_6 counter jump PSW2_RULE comment \"$remarks\""
+						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} ip6 daddr $FAKE_IP_6 counter jump PSW2_RULE comment $comment"
 						add_shunt_t_rule "${shunt_list6}" "nft add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} $(factor $udp_redir_ports "udp dport") ip6 daddr" "counter jump PSW2_RULE" "$remarks" 2>/dev/null
-						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} $(factor $udp_redir_ports "udp dport") counter jump PSW2_RULE comment \"$remarks\"" 2>/dev/null
-						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} $(REDIRECT $redir_port TPROXY) comment \"$remarks\"" 2>/dev/null
+						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} $(factor $udp_redir_ports "udp dport") counter jump PSW2_RULE comment $comment" 2>/dev/null
+						nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} $(REDIRECT $redir_port TPROXY) comment $comment" 2>/dev/null
 					}
 					log 2 "${msg2}"
 				}
-				nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} counter return comment \"$remarks\""
-				[ "$_ipv4" != "1" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} counter return comment \"$remarks\"" 2>/dev/null
+				nft "add rule $NFTABLE_NAME PSW2_MANGLE ip protocol udp ${_ipt_source} counter return comment $comment"
+				[ "$_ipv4" != "1" ] && nft "add rule $NFTABLE_NAME PSW2_MANGLE_V6 meta l4proto udp ${_ipt_source} counter return comment $comment" 2>/dev/null
 				unset nft_chain nft_j _ipt_source msg msg2 _ipv4 no_tcp_proxy no_udp_proxy
 			done
 			unset msg1
 		}
 		unset dns_redirect_port
-		unset $(cat "${TMP_ACL_PATH}/${sid}/var" | awk -F '=' '{print $1}' | tr "\n" " ")
+		unset flag remarks interface tcp_no_redir_ports udp_no_redir_ports tcp_redir_ports udp_redir_ports
+		unset client_proxy local_proxy node use node_remarks redir_port
 	done
 }
 
@@ -605,9 +655,12 @@ filter_server_port() {
 	for _ipt in 4 6; do
 		[ "$_ipt" == "4" ] && _ip_type=ip
 		[ "$_ipt" == "6" ] && _ip_type=ip6
-		nft "list chain $NFTABLE_NAME $nft_output_chain" 2>/dev/null | grep -q "${address}:${port}"
+		# Missing addresses of one family are normal, not failed nft mutations.
+		local _address=$(get_host_ip "ipv${_ipt}" "$address")
+		[ -n "$_address" ] || continue
+		nft "list chain $NFTABLE_NAME $nft_output_chain" 2>/dev/null | grep -q "${_address}:${port}"
 		if [ $? -ne 0 ]; then
-			nft "insert rule $NFTABLE_NAME $nft_output_chain meta l4proto $stream $_ip_type daddr $address $stream dport $port return comment \"${address}:${port}\"" 2>/dev/null
+			nft "insert rule $NFTABLE_NAME $nft_output_chain meta l4proto $stream $_ip_type daddr $_address $stream dport $port return comment \"${_address}:${port}\"" 2>/dev/null
 		fi
 	done
 }
@@ -686,6 +739,7 @@ update_wan_sets() {
 }
 
 add_firewall_rule() {
+	local filter_pids filter_pid acl_status=0
 	log_i18n 0 "Starting to load %s firewall rules..." "nftables"
 	gen_nft_tables
 	add_script_mwan3
@@ -747,10 +801,16 @@ add_firewall_rule() {
 
 	# Filter all node IPs
 	filter_vpsip > /dev/null 2>&1 &
+	filter_pids="$!"
 	filter_haproxy > /dev/null 2>&1 &
+	filter_pids="$filter_pids $!"
 	# Prevent some conditions
 	filter_vps_addr $(config_n_get $NODE address) > /dev/null 2>&1 &
+	filter_pids="$filter_pids $!"
 	filter_vps_addr $(config_n_get $NODE download_address) > /dev/null 2>&1 &
+	filter_pids="$filter_pids $!"
+	for filter_pid in $filter_pids; do wait "$filter_pid"; done
+	nft_result || return 1
 
 	accept_icmp=$(config_n_get @global_forwarding[0] accept_icmp 0)
 	accept_icmpv6=$(config_n_get @global_forwarding[0] accept_icmpv6 0)
@@ -880,30 +940,51 @@ add_firewall_rule() {
 		ip -6 route add local ::/0 dev lo table 999
 	}
 
-	load_acl
+	load_acl || acl_status=1
 
 	filter_direct_node_list > /dev/null 2>&1 &
+	filter_pid=$!
+	wait "$filter_pid"
+	[ "$acl_status" = 0 ] && nft_result || return 1
 
 	nft "insert rule $NFTABLE_NAME mangle_output meta skgid $DIRECT_GID counter return comment \"PSW2_DIRECT\""
 	nft "insert rule $NFTABLE_NAME nat_output meta skgid $DIRECT_GID counter return comment \"PSW2_DIRECT\""
 
+	nft_result || return 1
 	log_i18n 0 "%s firewall rules load complete!" "nftables"
 }
 
 del_firewall_rule() {
-	for nft in "dstnat" "srcnat" "nat_output" "mangle_prerouting" "mangle_output"; do
-		local handles=$(nft -a list chain $NFTABLE_NAME ${nft} 2>/dev/null | grep -E "PSW2_" | awk -F '# handle ' '{print$2}')
-		for handle in $handles; do
-			nft delete rule $NFTABLE_NAME ${nft} handle ${handle} 2>/dev/null
-		done
-	done
+	local status=0 tables table_state chain_state chain_name handles handle
+	# Distinguish a missing table from a failed query. Only inspect this table,
+	# and never delete foreign chains to make an owned set appear removable.
+	tables=$(nft list tables 2>/dev/null) || status=1
+	if [ "$status" = 0 ] && printf '%s\n' "$tables" | grep -Fxq "table $NFTABLE_NAME"; then
+		if table_state=$(nft -a list table $NFTABLE_NAME 2>/dev/null); then
+			for chain_name in "dstnat" "srcnat" "nat_output" "mangle_prerouting" "mangle_output"; do
+				printf '%s\n' "$table_state" | grep -Eq "^[[:space:]]*chain ${chain_name}[[:space:]]*\\{" || continue
+				if chain_state=$(nft -a list chain $NFTABLE_NAME ${chain_name} 2>/dev/null); then
+					handles=$(printf '%s\n' "$chain_state" | grep -E "PSW2_" | awk -F '# handle ' '{print$2}')
+					for handle in $handles; do
+						nft delete rule $NFTABLE_NAME ${chain_name} handle ${handle} 2>/dev/null || status=1
+					done
+				else
+					status=1
+				fi
+			done
 
-	for handle in $(nft -a list chains | grep -E "chain PSW2_" | grep -v "PSW2_RULE" | awk -F '# handle ' '{print$2}'); do
-		nft delete chain $NFTABLE_NAME handle ${handle} 2>/dev/null
-	done
+			for handle in $(printf '%s\n' "$table_state" | grep -E "chain PSW2_" | grep -v "PSW2_RULE" | awk -F '# handle ' '{print$2}'); do
+				nft delete chain $NFTABLE_NAME handle ${handle} 2>/dev/null || status=1
+			done
 
-	# Need to be removed at the end, otherwise it will show "Resource busy"
-	nft delete chain $NFTABLE_NAME handle $(nft -a list chains | grep -E "PSW2_RULE" | awk -F '# handle ' '{print$2}') 2>/dev/null
+			# Need to be removed at the end, otherwise it will show "Resource busy".
+			for handle in $(printf '%s\n' "$table_state" | grep -E "chain PSW2_RULE " | awk -F '# handle ' '{print$2}'); do
+				nft delete chain $NFTABLE_NAME handle ${handle} 2>/dev/null || status=1
+			done
+		else
+			status=1
+		fi
+	fi
 
 	ip rule del fwmark ${FWMARK} 2>/dev/null
 	ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null
@@ -911,19 +992,20 @@ del_firewall_rule() {
 	ip -6 rule del fwmark ${FWMARK} 2>/dev/null
 	ip -6 route del local ::/0 dev lo table 999 2>/dev/null
 
-	destroy_nftset $NFTSET_LOCAL
-	destroy_nftset $NFTSET_WAN
-	destroy_nftset $NFTSET_DIRECT
-	destroy_nftset $NFTSET_VPS
+	destroy_nftset $NFTSET_LOCAL || status=1
+	destroy_nftset $NFTSET_WAN || status=1
+	destroy_nftset $NFTSET_DIRECT || status=1
+	destroy_nftset $NFTSET_VPS || status=1
 
-	destroy_nftset $NFTSET_LOCAL6
-	destroy_nftset $NFTSET_WAN6
-	destroy_nftset $NFTSET_DIRECT6
-	destroy_nftset $NFTSET_VPS6
+	destroy_nftset $NFTSET_LOCAL6 || status=1
+	destroy_nftset $NFTSET_WAN6 || status=1
+	destroy_nftset $NFTSET_DIRECT6 || status=1
+	destroy_nftset $NFTSET_VPS6 || status=1
 
 	del_script_mwan3
 
-	log_i18n 0 "Delete %s rules is complete." "nftables"
+	[ "$status" = 0 ] && log_i18n 0 "Delete %s rules is complete." "nftables"
+	return "$status"
 }
 
 flush_nftset() {
@@ -943,10 +1025,10 @@ flush_include() {
 }
 
 gen_include() {
-	flush_include
+	flush_include || return 1
 	local nft_chain_file=$TMP_PATH/PSW2_RULE.nft
-	echo '#!/bin/sh' > $nft_chain_file
-	nft list table $NFTABLE_NAME >> $nft_chain_file
+	echo '#!/bin/sh' > $nft_chain_file || return 1
+	nft list table $NFTABLE_NAME >> $nft_chain_file || return 1
 
 	local __nft=" "
 	__nft=$(cat <<- EOF
@@ -956,7 +1038,7 @@ gen_include() {
 	EOF
 	)
 
-	cat <<-EOF >> $FWI
+	cat <<-EOF >> $FWI || return 1
 	${__nft}
 
 	return 0
@@ -966,22 +1048,30 @@ gen_include() {
 
 start() {
 	[ "$ENABLED_DEFAULT_ACL" == 0 -a "$ENABLED_ACLS" == 0 ] && return
-	add_firewall_rule
-	gen_include
+	nft_begin || return 1
+	add_firewall_rule || return 1
+	nft_result || return 1
+	gen_include || return 1
+	rm -f "$NFT_ERROR_FILE"
 }
 
 stop() {
 	[ -z "$(command -v log_i18n)" ] && . "$UTILS_PATH"
-	del_firewall_rule
+	local status=0
+	nft_begin || return 1
+	del_firewall_rule || status=1
 	[ $(config_n_get @global[0] flush_set "0") = "1" ] && {
 		uci -q delete ${CONFIG}.@global[0].flush_set
 		uci -q commit ${CONFIG}
 		#flush_table
-		flush_nftset
+		flush_nftset || status=1
 		rm -rf $TMP_PATH2/singbox*
 		rm -rf $TMP_PATH2/geo_output
 	}
-	flush_include
+	flush_include || status=1
+	nft_result || status=1
+	rm -f "$NFT_ERROR_FILE"
+	return "$status"
 }
 
 arg1=$1

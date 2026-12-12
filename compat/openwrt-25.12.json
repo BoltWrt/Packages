@@ -26,6 +26,43 @@
           ]
         ]
       }
+    },
+    "luci/applications/luci-app-smartdns": {
+      "commit": "8f0c70281189fbdc1cd102bc134c1f6cac3a4640",
+      "files": {
+        "htdocs/luci-static/resources/view/smartdns/smartdns.js": [
+          [
+            "function getServiceStatus() {\n\treturn L.resolveDefault(callServiceList(conf), {})\n\t\t.then(function (res) {\n\t\t\tvar is_running = false;\n\t\t\ttry {\n\t\t\t\tis_running = res[conf]['instances']['smartdns']['running'];\n\t\t\t} catch (e) { }\n\t\t\treturn is_running;\n\t\t});\n}\n\nfunction smartdnsServiceStatus() {\n\treturn Promise.all([\n\t\tgetServiceStatus()\n\t]);\n}\n\n",
+            "function getServiceStatus() {\n\treturn callServiceList(conf).then(function (res) {\n\t\tif (!res || typeof res !== 'object') throw new Error('Invalid service response');\n\t\treturn !!(res[conf] && res[conf].instances && res[conf].instances.smartdns && res[conf].instances.smartdns.running);\n\t}).catch(function () { return null; });\n}\n\nfunction smartdnsServiceStatus() {\n\tuci.unload('dhcp');\n\treturn Promise.all([\n\t\tgetServiceStatus(),\n\t\tuci.load('dhcp').then(function () {\n\t\t\treturn { servers: uci.get_first('dhcp', 'dnsmasq', 'server') };\n\t\t}).catch(function () { return { error: true }; })\n\t]);\n}\n\n"
+          ],
+          [
+            "\tvar dnsmasqServer = uci.get_first('dhcp', 'dnsmasq', 'server');",
+            "\tvar dnsmasqServer = res[1] && res[1].servers;\n\tif (isRunning === null || !res[1] || res[1].error)\n\t\treturn '<span style=\"color:red;font-weight:bold\">SmartDNS - ' + _('Unable to query service status') + '</span>';"
+          ],
+          [
+            "\t\tuci.unload('dhcp');\n\t\tuci.load('dhcp');\n",
+            ""
+          ]
+        ],
+        "Makefile": [
+          [
+            "PKG_RELEASE:=1",
+            "PKG_RELEASE:=2"
+          ]
+        ],
+        "po/zh_Hans/smartdns.po": [
+          [
+            "msgid \"\"\nmsgstr \"\"\n\"Project-Id-Version: luci-app-smartdns\\n\"\n\"POT-Creation-Date: 2025-11-13 01:05+0000\\n\"\n\"PO-Revision-Date: \\n\"\n\"Last-Translator: Automatically generated\\n\"\n\"Language-Team: none\\n\"\n\"Language: zh\\n\"\n\"MIME-Version: 1.0\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Content-Transfer-Encoding: 8bit\\n\"\n\"X-Generator: Poedit 2.2\\n\"\n\"X-Poedit-Basepath: ../../htdocs/luci-static/resources/view/smartdns\\n\"\n\"X-Poedit-SearchPath-0: .\\n\"\n",
+            "msgid \"\"\nmsgstr \"\"\n\"Project-Id-Version: luci-app-smartdns\\n\"\n\"POT-Creation-Date: 2025-11-13 01:05+0000\\n\"\n\"PO-Revision-Date: \\n\"\n\"Last-Translator: Automatically generated\\n\"\n\"Language-Team: none\\n\"\n\"Language: zh\\n\"\n\"MIME-Version: 1.0\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Content-Transfer-Encoding: 8bit\\n\"\n\"X-Generator: Poedit 2.2\\n\"\n\"X-Poedit-Basepath: ../../htdocs/luci-static/resources/view/smartdns\\n\"\n\"X-Poedit-SearchPath-0: .\\n\"\n\nmsgid \"Unable to query service status\"\nmsgstr \"无法查询服务状态\"\n"
+          ]
+        ],
+        "po/zh_Hant/smartdns.po": [
+          [
+            "msgid \"\"\nmsgstr \"\"\n\"PO-Revision-Date: 2023-03-15 14:40+0000\\n\"\n\"Last-Translator: Hulen <shift0106@gmail.com>\\n\"\n\"Language-Team: Chinese (Traditional) <https://hosted.weblate.org/projects/\"\n\"openwrt/luciapplicationssmartdns/zh_Hant/>\\n\"\n\"Language: zh_Hant\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Content-Transfer-Encoding: 8bit\\n\"\n\"Plural-Forms: nplurals=1; plural=0;\\n\"\n\"X-Generator: Weblate 4.16.2-dev\\n\"\n",
+            "msgid \"\"\nmsgstr \"\"\n\"PO-Revision-Date: 2023-03-15 14:40+0000\\n\"\n\"Last-Translator: Hulen <shift0106@gmail.com>\\n\"\n\"Language-Team: Chinese (Traditional) <https://hosted.weblate.org/projects/\"\n\"openwrt/luciapplicationssmartdns/zh_Hant/>\\n\"\n\"Language: zh_Hant\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Content-Transfer-Encoding: 8bit\\n\"\n\"Plural-Forms: nplurals=1; plural=0;\\n\"\n\"X-Generator: Weblate 4.16.2-dev\\n\"\n\nmsgid \"Unable to query service status\"\nmsgstr \"無法查詢服務狀態\"\n"
+          ]
+        ]
+      }
     }
   }
 }

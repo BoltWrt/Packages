@@ -33,7 +33,7 @@ mkdir -p "$LOCK_PATH" || {
 	# Keep this lock file: removing it would allow locks on different inodes.
 	# The worker holds the lock until restart returns; children must not inherit it.
 	logger -p notice -t network -s "${CONFIG}: restart when $INTERFACE ifup" 9>&-
-	"/etc/init.d/${CONFIG}" restart 9>&-
+	"/etc/init.d/${CONFIG}" restart iface 9>&-
 ) </dev/null >/dev/null 2>&1 &
 
 exit 0
